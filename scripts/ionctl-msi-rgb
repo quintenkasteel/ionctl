@@ -6,4 +6,7 @@ case "$color" in *[!0-9a-fA-F]*) exit 2;; esac
 devices=$(/usr/local/bin/openrgb --list-devices)
 index=$(printf '%s\n' "$devices" | sed -n 's/^\([0-9][0-9]*\): MSI MAG Z690 TORPEDO (MS-7D32)[[:space:]]*$/\1/p')
 case "$index" in ''|*[!0-9]*) echo "Expected exactly one verified MSI board" >&2; exit 1;; esac
-exec /usr/local/bin/openrgb --device "$index" --mode static --color "$color"
+/usr/local/bin/openrgb --device "$index" --mode static --color "$color"
+gpu=$(printf '%s\n' "$devices" | sed -n 's/^\([0-9][0-9]*\): Gigabyte GeForce RTX 3060 EAGLE OC V2[[:space:]]*$/\1/p')
+case "$gpu" in '') exit 0;; *[!0-9]*) exit 1;; esac
+exec /usr/local/bin/openrgb --device "$gpu" --mode direct --color "$color"
