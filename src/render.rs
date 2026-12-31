@@ -60,27 +60,37 @@ pub fn encode(image: &RgbImage) -> Result<Vec<u8>> {
         .flat_map(|px| p::rgb565(px[0], px[1], px[2]))
         .collect())
 }
-fn label(img: &mut RgbImage, text: &str, y: u32, scale: u32, color: Rgb<u8>) {
-    let width = text.chars().count() as u32 * 8 * scale;
-    let origin = p::WIDTH.saturating_sub(width) / 2;
-    for (i, c) in text.chars().enumerate() {
-        if let Some(glyph) = BASIC_FONTS.get(c) {
-            for (row, bits) in glyph.iter().enumerate() {
-                for col in 0..8 {
-                    if bits & (1 << col) != 0 {
-                        for dy in 0..scale {
-                            for dx in 0..scale {
-                                let x = origin + (i as u32 * 8 + col) * scale + dx;
-                                let y = y + row as u32 * scale + dy;
-                                if x < p::WIDTH && y < p::HEIGHT {
-                                    img.put_pixel(x, y, color);
-                                }
-                            }
-                        }
+fn font() -> Option<&'static fontdue::Font> {
+    static FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
+            .iter().find_map(|p| fontdue::Font::from_bytes(fs::read(p).ok()?, fontdue::FontSettings::default()).ok())
+    }).as_ref()
+}
+fn text(img: &mut RgbImage, value: &str, center: u32, baseline: u32, size: f32, color: Rgb<u8>) {
+    if let Some(font) = font() {
+        let width: f32 = value.chars().map(|c| font.metrics(c,size).advance_width).sum();
+        let mut x = center as f32 - width/2.0;
+        for c in value.chars() {
+            let (m, bitmap) = font.rasterize(c,size);
+            let left = x.round() as i32 + m.xmin;
+            let top = baseline as i32 - m.ymin - m.height as i32;
+            for y in 0..m.height {
+                for col in 0..m.width {
+                    let px=left+col as i32; let py=top+y as i32;
+                    if px>=0 && py>=0 && px<480 && py<480 {
+                        let a=bitmap[y*m.width+col] as u32;
+                        let old=img.get_pixel_mut(px as u32,py as u32);
+                        *old=Rgb([0,1,2].map(|i| ((old[i] as u32*(255-a)+color[i] as u32*a)/255) as u8));
                     }
                 }
             }
+            x+=m.advance_width;
         }
+    } else {
+        let scale=(size/8.0).round().max(1.0) as u32;
+        let value=value.replace('°'," ");
+        at(img,&value,center.saturating_sub(value.chars().count() as u32*8*scale/2),baseline.saturating_sub(8*scale),scale,color);
     }
 }
 fn temp(path: Option<&Path>) -> Option<f64> {
@@ -200,50 +210,50 @@ fn memory(g: &Gpu) -> (String, Option<f64>) {
         _ => ("N/A".into(),None),
     }
 }
-fn gpu_panel(img: &mut RgbImage, g: &Gpu, x: u32, accent: Rgb<u8>) {
-    let white = Rgb([235,242,250]);
-    let muted = Rgb([140,157,179]);
-    let name: String = g.name.chars().take(17).collect();
-    at(img,&name,x,220,1,accent);
-    at(img,&g.temperature.map_or("-- C".into(),|v|format!("{v:.0} C")),x,240,3,white);
-    at(img,"VRAM",x,280,1,muted);
-    let (mem,ratio) = memory(g);
-    at(img,&mem,x,294,2,white);
-    rect(img,x,317,144,6,Rgb([35,48,66]));
-    if let Some(r)=ratio { rect(img,x,317,(144.0*r).round() as u32,6,accent); }
-    at(img,&g.load.map_or("LOAD N/A".into(),|v|format!("LOAD {v}%")),x,336,1,muted);
+fn gpu_panel(img: &mut RgbImage, g: &Gpu, center: u32, accent: Rgb<u8>) {
+    let white=Rgb([241,245,249]); let muted=Rgb([151,168,188]);
+    let name: String=g.name.chars().take(17).collect();
+    text(img,&name,center,224,17.0,accent);
+    text(img,&g.temperature.map_or("—".into(),|v|format!("{v:.0}°C")),center,268,38.0,white);
+    let (mem,ratio)=memory(g);
+    text(img,"VRAM",center,294,13.0,muted);
+    text(img,&mem.replace('G'," GiB"),center,317,17.0,white);
+    rect(img,center-66,328,132,5,Rgb([35,48,66]));
+    if let Some(r)=ratio { rect(img,center-66,328,(132.0*r).round() as u32,5,accent); }
+    text(img,&g.load.map_or("Load —".into(),|v|format!("Load {v}%")),center,354,15.0,muted);
 }
 pub fn dashboard(cpu: Option<&Path>, gpu: Option<&Path>) -> DynamicImage {
-    let mut img = RgbImage::new(p::WIDTH,p::HEIGHT);
+    let mut img=RgbImage::new(p::WIDTH,p::HEIGHT);
     for (x,y,px) in img.enumerate_pixels_mut() {
-        let r = ((x as f64-239.5).powi(2)+(y as f64-239.5).powi(2)).sqrt();
-        *px = if (222.0..225.0).contains(&r) { Rgb([34,68,88]) }
-        else if r < 222.0 { Rgb([9,17,29]) } else { Rgb([0,0,0]) };
+        let r=((x as f64-239.5).powi(2)+(y as f64-239.5).powi(2)).sqrt();
+        let a=((y as f64-239.5).atan2(x as f64-239.5).to_degrees()+450.0)%360.0;
+        *px=if (222.0..225.0).contains(&r) && !(135.0..225.0).contains(&a) { Rgb([39,85,110]) }
+        else if r<222.0 { let t=(1.0-r/222.0).max(0.0); Rgb([(8.0+9.0*t) as u8,(13.0+15.0*t) as u8,(22.0+24.0*t) as u8]) }
+        else { Rgb([0,0,0]) };
     }
-    let cyan=Rgb([80,211,255]);
-    let white=Rgb([235,242,250]);
-    label(&mut img,"SYSTEM / LIVE",58,2,Rgb([140,157,179]));
-    label(&mut img,"CPU PACKAGE",95,2,cyan);
-    label(&mut img,&temp(cpu).map_or("-- C".into(),|v|format!("{v:.0} C")),122,6,white);
-    rect(&mut img,83,194,314,2,Rgb([35,48,66]));
+    let cyan=Rgb([90,210,255]); let white=Rgb([241,245,249]); let muted=Rgb([151,168,188]);
+    text(&mut img,"SYSTEM MONITOR",240,68,16.0,muted);
+    text(&mut img,"CPU PACKAGE",240,101,17.0,cyan);
+    text(&mut img,&temp(cpu).map_or("—".into(),|v|format!("{v:.0}°C")),240,166,64.0,white);
+    rect(&mut img,85,190,310,1,Rgb([35,48,66]));
     let mut gpus=amd_gpus();
     if let Some(path)=gpu {
         if let Some(g)=gpus.first_mut() { g.temperature=temp(Some(path)); }
-        else { gpus.push(Gpu { name:"GPU".into(),temperature:temp(Some(path)),..Gpu::default() }); }
+        else { gpus.push(Gpu {name:"GPU".into(),temperature:temp(Some(path)),..Gpu::default()}); }
     }
-    let amd_count=gpus.len();
-    gpus.extend(nvidia_gpus());
-    if gpus.is_empty() { label(&mut img,"NO GPU METRICS",260,2,white); }
+    let amd_count=gpus.len(); gpus.extend(nvidia_gpus());
+    if gpus.is_empty() { text(&mut img,"No GPU metrics",240,275,22.0,white); }
     else {
-        // Rotate pairs every five seconds when more than two GPUs are present.
-        let page_count=gpus.len().div_ceil(2);
-        let page=(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()/5) as usize % page_count;
+        let pages=gpus.len().div_ceil(2);
+        let page=(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()/5) as usize%pages;
+        let count=(gpus.len()-page*2).min(2);
         for (slot,g) in gpus.iter().enumerate().skip(page*2).take(2) {
-            gpu_panel(&mut img,g,if slot%2==0 {80} else {248},if slot<amd_count {Rgb([255,105,110])} else {Rgb([166,226,90])});
+            gpu_panel(&mut img,g,if count==1 {240} else if slot%2==0 {150} else {330},if slot<amd_count {Rgb([255,116,122])} else {Rgb([174,230,110])});
         }
-        if page_count>1 { label(&mut img,&format!("GPU PAGE {}/{}",page+1,page_count),374,1,white); }
+        if count==2 { rect(&mut img,239,215,1,140,Rgb([35,48,66])); }
+        if pages>1 { text(&mut img,&format!("GPU {}/{}",page+1,pages),240,382,13.0,muted); }
     }
-    label(&mut img,"ION / TELEMETRY",398,1,Rgb([140,157,179]));
+    text(&mut img,"ION  /  LIVE",240,405,15.0,muted);
     DynamicImage::ImageRgb8(img)
 }
 #[cfg(test)]
