@@ -119,41 +119,146 @@ pub fn sensor(kind: &str) -> Option<std::path::PathBuf> {
     // Multiple matching sensors are ambiguous; request explicit path.
     if paths.len() == 1 { paths.pop() } else { None }
 }
-pub fn dashboard(cpu: Option<&Path>, gpu: Option<&Path>) -> DynamicImage {
-    let mut img = RgbImage::new(p::WIDTH, p::HEIGHT);
-    for (x, y, px) in img.enumerate_pixels_mut() {
-        let r = ((x as f64 - 239.5).powi(2) + (y as f64 - 239.5).powi(2)).sqrt();
-        *px = if (214.0..218.0).contains(&r) {
-            Rgb([20, 140, 170])
-        } else if r < 214.0 {
-            Rgb([7, 15, 24])
-        } else {
-            Rgb([0, 0, 0])
-        };
+#[derive(Debug, Default)]
+struct Gpu {
+    name: String,
+    pci: String,
+    temperature: Option<f64>,
+    used: Option<u64>,
+    total: Option<u64>,
+    load: Option<u64>,
+}
+fn number(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+fn amd_gpus() -> Vec<Gpu> {
+    let mut result = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
+        for entry in entries.flatten() {
+            let h = entry.path();
+            if fs::read_to_string(h.join("name")).unwrap_or_default().trim() != "amdgpu" {
+                continue;
+            }
+            let d = h.join("device");
+            let pci = d.canonicalize().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+            let total = number(&d.join("mem_info_vram_total"));
+            let used = number(&d.join("mem_info_vram_used"));
+            let name = match fs::read_to_string(d.join("device")).unwrap_or_default().trim() {
+                "0x7551" => "RADEON 7551",
+                _ => "AMD RADEON",
+            };
+            result.push(Gpu { name: name.into(), pci, temperature: temp(Some(&h.join("temp1_input"))), used, total, load: number(&d.join("gpu_busy_percent")) });
+        }
     }
-    let cyan = Rgb([75, 220, 245]);
-    let white = Rgb([235, 242, 250]);
-    label(&mut img, "CPU TEMP", 75, 3, cyan);
-    label(
-        &mut img,
-        &temp(cpu).map_or("N/A".into(), |v| format!("{v:.1} C")),
-        115,
-        7,
-        white,
-    );
-    label(&mut img, "GPU TEMP", 220, 3, cyan);
-    label(
-        &mut img,
-        &temp(gpu).map_or("N/A".into(), |v| format!("{v:.1} C")),
-        260,
-        7,
-        white,
-    );
+    result.sort_by(|a,b| a.pci.cmp(&b.pci));
+    result
+}
+fn parse_nvidia(output: &str) -> Vec<Gpu> {
+    output.lines().filter_map(|line| {
+        let fields: Vec<_> = line.split(',').map(str::trim).collect();
+        if fields.len() != 6 { return None; }
+        let mib = |s: &str| s.parse::<u64>().ok()?.checked_mul(1024 * 1024);
+        Some(Gpu {
+            name: fields[0].replace("NVIDIA GeForce ", "").replace("NVIDIA ", "").to_uppercase(),
+            pci: fields[1].into(),
+            temperature: fields[2].parse::<f64>().ok().filter(|v| v.is_finite()),
+            used: mib(fields[3]), total: mib(fields[4]), load: fields[5].parse().ok(),
+        })
+    }).collect()
+}
+fn nvidia_gpus() -> Vec<Gpu> {
+    // Use a bounded subprocess; missing drivers and unsupported metrics are nonfatal.
+    let output = std::process::Command::new("/usr/bin/timeout")
+        .args(["2s", "/usr/bin/nvidia-smi", "--query-gpu=name,pci.bus_id,temperature.gpu,memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"])
+        .output();
+    match output {
+        Ok(o) if o.status.success() => parse_nvidia(&String::from_utf8_lossy(&o.stdout)),
+        _ => Vec::new(),
+    }
+}
+fn rect(img: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: Rgb<u8>) {
+    for yy in y..(y+h).min(img.height()) {
+        for xx in x..(x+w).min(img.width()) { img.put_pixel(xx, yy, color); }
+    }
+}
+fn at(img: &mut RgbImage, text: &str, x: u32, y: u32, scale: u32, color: Rgb<u8>) {
+    for (i,c) in text.chars().enumerate() {
+        if let Some(glyph) = BASIC_FONTS.get(c) {
+            for (row,bits) in glyph.iter().enumerate() {
+                for col in 0..8 {
+                    if bits & (1 << col) != 0 {
+                        rect(img, x+(i as u32*8+col)*scale, y+row as u32*scale, scale, scale, color);
+                    }
+                }
+            }
+        }
+    }
+}
+fn memory(g: &Gpu) -> (String, Option<f64>) {
+    match (g.used,g.total) {
+        (Some(u),Some(t)) if t > 0 => (format!("{:.1}/{:.1}G", u as f64/1073741824.0,t as f64/1073741824.0),Some((u as f64/t as f64).clamp(0.0,1.0))),
+        _ => ("N/A".into(),None),
+    }
+}
+fn gpu_panel(img: &mut RgbImage, g: &Gpu, x: u32, accent: Rgb<u8>) {
+    let white = Rgb([235,242,250]);
+    let muted = Rgb([140,157,179]);
+    let name: String = g.name.chars().take(17).collect();
+    at(img,&name,x,220,1,accent);
+    at(img,&g.temperature.map_or("-- C".into(),|v|format!("{v:.0} C")),x,240,3,white);
+    at(img,"VRAM",x,280,1,muted);
+    let (mem,ratio) = memory(g);
+    at(img,&mem,x,294,2,white);
+    rect(img,x,317,144,6,Rgb([35,48,66]));
+    if let Some(r)=ratio { rect(img,x,317,(144.0*r).round() as u32,6,accent); }
+    at(img,&g.load.map_or("LOAD N/A".into(),|v|format!("LOAD {v}%")),x,336,1,muted);
+}
+pub fn dashboard(cpu: Option<&Path>, gpu: Option<&Path>) -> DynamicImage {
+    let mut img = RgbImage::new(p::WIDTH,p::HEIGHT);
+    for (x,y,px) in img.enumerate_pixels_mut() {
+        let r = ((x as f64-239.5).powi(2)+(y as f64-239.5).powi(2)).sqrt();
+        *px = if (222.0..225.0).contains(&r) { Rgb([34,68,88]) }
+        else if r < 222.0 { Rgb([9,17,29]) } else { Rgb([0,0,0]) };
+    }
+    let cyan=Rgb([80,211,255]);
+    let white=Rgb([235,242,250]);
+    label(&mut img,"SYSTEM / LIVE",58,2,Rgb([140,157,179]));
+    label(&mut img,"CPU PACKAGE",95,2,cyan);
+    label(&mut img,&temp(cpu).map_or("-- C".into(),|v|format!("{v:.0} C")),122,6,white);
+    rect(&mut img,83,194,314,2,Rgb([35,48,66]));
+    let mut gpus=amd_gpus();
+    if let Some(path)=gpu {
+        if let Some(g)=gpus.first_mut() { g.temperature=temp(Some(path)); }
+        else { gpus.push(Gpu { name:"GPU".into(),temperature:temp(Some(path)),..Gpu::default() }); }
+    }
+    let amd_count=gpus.len();
+    gpus.extend(nvidia_gpus());
+    if gpus.is_empty() { label(&mut img,"NO GPU METRICS",260,2,white); }
+    else {
+        // Rotate pairs every five seconds when more than two GPUs are present.
+        let page_count=gpus.len().div_ceil(2);
+        let page=(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()/5) as usize % page_count;
+        for (slot,g) in gpus.iter().enumerate().skip(page*2).take(2) {
+            gpu_panel(&mut img,g,if slot%2==0 {80} else {248},if slot<amd_count {Rgb([255,105,110])} else {Rgb([166,226,90])});
+        }
+        if page_count>1 { label(&mut img,&format!("GPU PAGE {}/{}",page+1,page_count),374,1,white); }
+    }
+    label(&mut img,"ION / TELEMETRY",398,1,Rgb([140,157,179]));
     DynamicImage::ImageRgb8(img)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nvidia_csv_and_memory() {
+        let g = parse_nvidia("NVIDIA GeForce RTX 3060, 00000000:08:00.0, 40, 1587, 12288, 0");
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].temperature, Some(40.0));
+        assert_eq!(g[0].total, Some(12 * 1073741824));
+        assert_eq!(memory(&g[0]).0, "1.5/12.0G");
+        assert!(parse_nvidia("invalid").is_empty());
+        assert_eq!(memory(&Gpu::default()).1, None);
+    }
     #[test]
     fn arbitrary_rotation() {
         let mut original = RgbImage::new(480, 480);
