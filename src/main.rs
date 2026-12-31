@@ -1,0 +1,318 @@
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use image::{AnimationDecoder, DynamicImage, ImageReader};
+use ionctl::{protocol as p, render, usb::Device};
+use std::{
+    fs::File,
+    io::BufReader,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[arg(long, global = true)]
+    device: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Enumerate matching devices without writing.
+    List,
+    /// Read LCD capabilities and current settings.
+    Info,
+    /// Export a rotated 480x480 preview; no device required.
+    Render {
+        input: PathBuf,
+        output: PathBuf,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        rotate: f64,
+    },
+    /// Export the binary RGB565 frame for offline inspection.
+    Encode {
+        input: PathBuf,
+        output: PathBuf,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        rotate: f64,
+    },
+    #[command(subcommand)]
+    Display(Display),
+}
+#[derive(Subcommand)]
+enum Display {
+    /// Set verified LCD brightness (0-100). No pump or fan commands.
+    Brightness { percent: u8 },
+    /// Set native quarter-turn orientation (0/90/180/270).
+    Rotate {
+        #[arg(allow_hyphen_values = true)]
+        degrees: i32,
+    },
+    /// Set the LCD display mode to on or off.
+    Power {
+        #[arg(value_parser=["on","off"])]
+        state: String,
+    },
+    /// Show a still image via the experimental bulk transport.
+    Image {
+        input: PathBuf,
+        #[command(flatten)]
+        options: Stream,
+    },
+    /// Play a GIF via the experimental bulk transport.
+    Gif {
+        input: PathBuf,
+        #[command(flatten)]
+        options: Stream,
+    },
+    /// Display live CPU and GPU temperatures from Linux hwmon.
+    Dashboard {
+        #[arg(long)]
+        cpu_sensor: Option<PathBuf>,
+        #[arg(long)]
+        gpu_sensor: Option<PathBuf>,
+        #[command(flatten)]
+        options: Stream,
+    },
+}
+#[derive(Args)]
+struct Stream {
+    /// Enable statically verified but not hardware-tested streaming.
+    #[arg(long)]
+    experimental: bool,
+    /// Software rotation in clockwise degrees, additional to native orientation.
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    rotate: f64,
+    /// Maximum frame rate (1-15).
+    #[arg(long,default_value_t=5,value_parser=clap::value_parser!(u8).range(1..=15))]
+    fps: u8,
+    /// Run for N seconds (0 = until Ctrl-C).
+    #[arg(long, default_value_t = 0)]
+    seconds: u64,
+}
+fn load(path: &PathBuf) -> Result<DynamicImage> {
+    let mut reader = ImageReader::open(path)?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader.decode()?)
+}
+fn make_frame(image: &DynamicImage, angle: f64) -> Result<Vec<u8>> {
+    render::encode(&render::render(image, angle)?)
+}
+struct Frame {
+    pixels: Vec<u8>,
+    duration: Duration,
+}
+fn gif_frames(path: &PathBuf, angle: f64) -> Result<Vec<Frame>> {
+    let file = File::open(path)?;
+    ensure!(
+        file.metadata()?.len() <= 32 * 1024 * 1024,
+        "GIF exceeds 32 MiB"
+    );
+    let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file))?;
+    use image::ImageDecoder;
+    let (w, h) = decoder.dimensions();
+    ensure!(w <= 2048 && h <= 2048, "GIF dimensions exceed 2048x2048");
+    let mut frames = Vec::new();
+    for frame in decoder.into_frames() {
+        ensure!(
+            frames.len() < 240,
+            "GIF exceeds 240 frames; shorten it first"
+        );
+        let frame = frame?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        let duration = Duration::from_secs_f64((num as f64 / den as f64 / 1000.0).max(0.02));
+        frames.push(Frame {
+            pixels: make_frame(&DynamicImage::ImageRgba8(frame.into_buffer()), angle)?,
+            duration,
+        });
+    }
+    ensure!(!frames.is_empty(), "GIF has no frames");
+    Ok(frames)
+}
+fn stream(
+    device: &Device,
+    options: &Stream,
+    mut frame: impl FnMut(Duration) -> Result<Vec<u8>>,
+) -> Result<()> {
+    ensure!(
+        options.experimental,
+        "bulk streaming is not yet hardware-tested; pass --experimental to opt in"
+    );
+    ensure!(options.rotate.is_finite(), "rotation must be finite");
+    let mut hid = device.open()?;
+    hid.caps()?.require_ion()?;
+    let old_mode = hid.value(p::MODE)?;
+    ensure!(old_mode <= 1, "unexpected display mode");
+    let mut bulk = device.open_bulk()?;
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = running.clone();
+    ctrlc::set_handler(move || flag.store(false, Ordering::Relaxed))?;
+    let interval = Duration::from_secs_f64(1.0 / options.fps as f64);
+    let start = Instant::now();
+    // If already on, avoid any SET_FEATURE. Do not touch the native rotation,
+    // brightness, RGB, fan, pump, save-config or firmware interfaces.
+    eprintln!(
+        "Streaming to {} (Ctrl-C to stop). Hardware validation pending.",
+        device.node.display()
+    );
+    let result = (|| -> Result<()> {
+        if old_mode == 0 {
+            hid.set_mode(true)?;
+        }
+        let mut last_alive = None::<Instant>;
+        while running.load(Ordering::Relaxed)
+            && (options.seconds == 0 || start.elapsed() < Duration::from_secs(options.seconds))
+        {
+            let begin = Instant::now();
+            if last_alive.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                hid.keepalive()?;
+                last_alive = Some(Instant::now());
+            }
+            let pixels = frame(start.elapsed())?;
+            p::send_frame(&mut bulk, &pixels)?;
+            let sleep = interval.saturating_sub(begin.elapsed());
+            thread::sleep(sleep);
+        }
+        Ok(())
+    })();
+    // Restore only the mode changed by this process, even on transfer error.
+    let restore = if old_mode == 0 {
+        hid.set_mode(false)
+    } else {
+        Ok(())
+    };
+    match (result, restore) {
+        (Ok(()), r) => r,
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(r)) => Err(e.context(format!("also failed to restore display mode: {r}"))),
+    }
+}
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::List => {
+            let devices = ionctl::usb::discover()?;
+            for d in &devices {
+                println!(
+                    "{} USB {:03}:{:03} 2516:0208",
+                    d.node.display(),
+                    d.bus,
+                    d.address
+                );
+            }
+            if devices.is_empty() {
+                println!("No MasterLiquid 360 Ion found");
+            }
+        }
+        Command::Info => {
+            let d = Device::select(cli.device.as_deref())?;
+            let h = d.open()?;
+            let caps = h.caps()?;
+            println!("{caps:#?}");
+            println!("Display mode: {}", h.value(p::MODE)?);
+            println!("Brightness: {}%", h.value(p::BRIGHTNESS)?);
+            let code = h.value(p::ROTATION)?;
+            println!(
+                "Rotation: {} degrees (code {code})",
+                p::rotation_degrees(code)?
+            );
+        }
+        Command::Render {
+            input,
+            output,
+            rotate,
+        } => render::render(&load(&input)?, rotate)?.save(output)?,
+        Command::Encode {
+            input,
+            output,
+            rotate,
+        } => std::fs::write(output, make_frame(&load(&input)?, rotate)?)?,
+        Command::Display(display) => match display {
+            Display::Brightness { percent } => {
+                p::brightness(percent)?;
+                Device::select(cli.device.as_deref())?
+                    .open()?
+                    .set_brightness(percent)?;
+                println!("LCD brightness readback: {percent}%");
+            }
+            Display::Rotate { degrees } => {
+                p::rotation(degrees)?;
+                Device::select(cli.device.as_deref())?
+                    .open()?
+                    .set_rotation(degrees)?;
+                println!("LCD rotation readback: {} degrees", degrees.rem_euclid(360));
+            }
+            Display::Power { state } => {
+                Device::select(cli.device.as_deref())?
+                    .open()?
+                    .set_mode(state == "on")?;
+                println!("LCD mode readback: {state}");
+            }
+            Display::Image { input, options } => {
+                let pixels = make_frame(&load(&input)?, options.rotate)?;
+                stream(&Device::select(cli.device.as_deref())?, &options, |_| {
+                    Ok(pixels.clone())
+                })?;
+            }
+            Display::Gif { input, options } => {
+                let frames = gif_frames(&input, options.rotate)?;
+                let total: Duration = frames.iter().map(|f| f.duration).sum();
+                stream(
+                    &Device::select(cli.device.as_deref())?,
+                    &options,
+                    |elapsed| {
+                        let mut t =
+                            Duration::from_secs_f64(elapsed.as_secs_f64() % total.as_secs_f64());
+                        for f in &frames {
+                            if t < f.duration {
+                                return Ok(f.pixels.clone());
+                            }
+                            t = t.saturating_sub(f.duration);
+                        }
+                        Ok(frames.last().unwrap().pixels.clone())
+                    },
+                )?;
+            }
+            Display::Dashboard {
+                cpu_sensor,
+                gpu_sensor,
+                options,
+            } => {
+                let cpu = cpu_sensor.or_else(|| render::sensor("cpu"));
+                let gpu = gpu_sensor.or_else(|| render::sensor("gpu"));
+                eprintln!("CPU sensor: {cpu:?}; GPU sensor: {gpu:?} (N/A if not found)");
+                let mut cached = None::<(u64, Vec<u8>)>;
+                stream(
+                    &Device::select(cli.device.as_deref())?,
+                    &options,
+                    |elapsed| {
+                        let n = elapsed.as_secs();
+                        if cached.as_ref().is_none_or(|(last, _)| *last != n) {
+                            cached = Some((
+                                n,
+                                make_frame(
+                                    &render::dashboard(cpu.as_deref(), gpu.as_deref()),
+                                    options.rotate,
+                                )?,
+                            ));
+                        }
+                        Ok(cached.as_ref().unwrap().1.clone())
+                    },
+                )?;
+            }
+        },
+    }
+    Ok(())
+}
+fn main() -> Result<()> {
+    run(Cli::parse()).context("ionctl")
+}

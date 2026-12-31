@@ -1,0 +1,16 @@
+[package]
+name = "ionctl"
+version = "0.1.0"
+edition = "2024"
+description = "Linux LCD controller for Cooler Master MasterLiquid 360 Ion"
+license = "MIT"
+repository = "https://github.com/quintenkasteel/ionctl"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+font8x8 = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+libc = "0.2"
+rusb = { version = "0.9", features = ["vendored"] }

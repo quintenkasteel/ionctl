@@ -1,0 +1,3 @@
+# Allow active local desktop sessions to control only this device.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="2516", ATTRS{idProduct}=="0208", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2516", ATTR{idProduct}=="0208", TAG+="uaccess"
