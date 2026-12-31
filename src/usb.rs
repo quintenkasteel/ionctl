@@ -93,8 +93,18 @@ impl Device {
                 && u16::from_ne_bytes(info[6..8].try_into()?) == p::PID,
             "opened device is not the expected Ion USB HID"
         );
+        // HIDIOCGRDESCSIZE returns the actual descriptor length. HIDIOCGRDESC
+        // rejects requests larger than that length, even though its ABI buffer
+        // always contains HID_MAX_DESCRIPTOR_SIZE (4096) bytes.
+        let mut size = [0u8; 4];
+        h.ioctl(0x01, 2, &mut size)?;
+        let descriptor_size = u32::from_ne_bytes(size);
+        ensure!(
+            (1..=4096).contains(&descriptor_size),
+            "invalid HID descriptor size: {descriptor_size}"
+        );
         let mut desc = vec![0; 4100];
-        desc[..4].copy_from_slice(&4096u32.to_ne_bytes());
+        desc[..4].copy_from_slice(&descriptor_size.to_ne_bytes());
         h.ioctl(0x02, 2, &mut desc)?;
         let len = u32::from_ne_bytes(desc[..4].try_into()?) as usize;
         let expected = p::hex(include_str!("../fixtures/report-descriptor.hex"))?;
