@@ -14,3 +14,4 @@ font8x8 = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 libc = "0.2"
 rusb = { version = "0.9", features = ["vendored"] }
+fontdue = "0.9"
