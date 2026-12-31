@@ -1,0 +1,21 @@
+[Unit]
+Description=MasterLiquid Ion LCD telemetry dashboard
+After=systemd-udev-trigger.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=ION_ROTATION=60
+EnvironmentFile=-/etc/default/ionctl-dashboard
+ExecStart=/usr/local/bin/ionctl display dashboard --rotate ${ION_ROTATION} --experimental --fps 2
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
