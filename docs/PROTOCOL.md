@@ -7,8 +7,10 @@
 - **Static-confirmed**: inspected actual vendor executable, followed function,
   descriptor mapping and transport call paths. This establishes what MasterCTRL
   sends, not how the cooler behaves on Linux.
-- **Not hardware-tested**: no attached Ion in the build environment. All SET and
-  bulk streaming behavior requires real-device validation.
+- **Owner hardware-validated**: LCD image/dashboard streaming, brightness, and
+  rotation. Software rotation of 60° aligns the owner’s mounted display.
+- **Not hardware-tested**: new RGB settings; see [RGB integration](rgb.md).
+  No attached Ion in the build environment.
 
 ## Vendor software acquisition
 

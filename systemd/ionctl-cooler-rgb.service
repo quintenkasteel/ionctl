@@ -1,0 +1,17 @@
+[Unit]
+Description=MasterLiquid Ion startup RGB lighting (experimental; opt-in)
+After=systemd-udev-trigger.service
+Before=ionctl-dashboard.service
+
+[Service]
+Type=oneshot
+Environment=ION_RGB_COLOR=0000FF
+EnvironmentFile=-/etc/default/ionctl-cooler-rgb
+ExecStart=/usr/local/bin/ionctl rgb set ${ION_RGB_COLOR} --experimental
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=ionctl-dashboard.service

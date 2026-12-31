@@ -54,3 +54,33 @@ fn invalid_controls_fail_before_usb() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("0..100"));
 }
+
+#[test]
+fn rgb_validation_and_preview() {
+    let cli = env!("CARGO_BIN_EXE_ionctl");
+    let out = Command::new(cli)
+        .args(["rgb", "set", "0000FF"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--experimental"));
+    let out = Command::new(cli)
+        .args(["rgb", "set", "not-a-color", "--experimental"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("hexadecimal"));
+    let path = std::env::temp_dir().join(format!("ionctl-dashboard-{}.png", std::process::id()));
+    assert!(
+        Command::new(cli)
+            .args(["dashboard-preview", "--sample"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let img = image::open(&path).unwrap().to_rgb8();
+    assert_eq!(img.dimensions(), (480, 480));
+    assert_ne!(*img.get_pixel(240, 240), Rgb([0, 0, 0]));
+    fs::remove_file(path).unwrap();
+}

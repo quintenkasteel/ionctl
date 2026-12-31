@@ -1,12 +1,15 @@
-use crate::protocol::{self as p, BulkSink, Caps};
+use crate::{
+    protocol::{self as p, BulkSink, Caps},
+    rgb,
+};
 use anyhow::{Context, Result, bail, ensure};
 use rusb::{DeviceHandle, Direction, GlobalContext, TransferType};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SYS: &str = "/sys/class/hidraw";
@@ -208,6 +211,160 @@ impl Hid {
     pub fn set_mode(&self, enabled: bool) -> Result<()> {
         self.set([p::MODE, u8::from(enabled)])
     }
+    pub fn ring_caps(&self) -> Result<Vec<u8>> {
+        let mut data = [0; rgb::RING_CAPABILITIES_LEN];
+        data[0] = rgb::RING_CAPABILITIES;
+        let n = self
+            .ioctl(0x07, 3, &mut data)
+            .context("read ring capabilities")?;
+        ensure!(n == data.len(), "short ring capabilities read: {n}");
+        rgb::ring_effects(&data).with_context(|| format!("Ring capability bytes: {data:02X?}"))
+    }
+
+    pub fn ring_status(&self) -> Result<rgb::Ring> {
+        let mut data = [0; rgb::RING_CONTROL_LEN];
+        data[0] = rgb::RING_CONTROL;
+        let n = self
+            .ioctl(0x07, 3, &mut data)
+            .context("read ring lighting")?;
+        ensure!(n == data.len(), "short ring lighting read: {n}");
+        rgb::Ring::parse(&data)
+    }
+
+    pub fn ring_set(&self, color: rgb::Color, brightness: Option<u8>) -> Result<rgb::Ring> {
+        let effects = self.ring_caps()?;
+        let current = self.ring_status()?;
+        let mut packet = current.static_packet(&effects, color, brightness)?;
+        let n = self
+            .ioctl(0x06, 3, &mut packet)
+            .context("set ring lighting feature")?;
+        ensure!(n == packet.len(), "short ring lighting write: {n}");
+        let mut last = self.ring_status()?;
+        // Allow firmware a brief settling period before declaring a mismatch.
+        if !last.matches(color) {
+            std::thread::sleep(Duration::from_millis(150));
+            last = self.ring_status()?;
+        }
+        ensure!(
+            last.matches(color),
+            "ring write sent, but readback differs: {last}"
+        );
+        Ok(last)
+    }
+
+    pub fn rgb_caps(&self) -> Result<rgb::Caps> {
+        let mut data = [0; rgb::CAPABILITIES_LEN];
+        data[0] = rgb::CAPABILITIES;
+        let n = self
+            .ioctl(0x07, 3, &mut data)
+            .context("read lighting capabilities")?;
+        ensure!(n == data.len(), "short RGB capabilities read: {n}");
+        rgb::Caps::parse(&data).with_context(|| format!("RGB capability bytes: {data:02X?}"))
+    }
+
+    // HIDIOCSOUTPUT, SET_REPORT(Output), matches the vendor's control transfer.
+    // These are private and reachable only through the typed lighting API.
+    fn rgb_output(&self, data: &mut [u8]) -> Result<()> {
+        ensure!(
+            matches!(
+                (data.first(), data.len()),
+                (Some(&rgb::REQUEST), 4) | (Some(&rgb::CONTROL), rgb::CONTROL_LEN)
+            ),
+            "unexpected RGB output report"
+        );
+        let n = self
+            .ioctl(0x0b, 3, data)
+            .context("RGB HID SET_REPORT (output)")?;
+        ensure!(n == data.len(), "short RGB output: {n}/{}", data.len());
+        Ok(())
+    }
+
+    pub fn rgb_status(&mut self, caps: &rgb::Caps, port: u8) -> Result<rgb::Lighting> {
+        let mut request = rgb::query(caps, port)?;
+        self.rgb_output(&mut request)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // Interrupt inputs can include other reports. Read only the matching
+        // lighting response, bounding the wait even on unsolicited telemetry.
+        let mut data = [0u8; 256];
+        while Instant::now() < deadline {
+            let ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .max(1) as i32;
+            let mut fd = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let n = unsafe { libc::poll(&mut fd, 1, ms) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).context("poll RGB input");
+            }
+            if n == 0 {
+                break;
+            }
+            ensure!(fd.revents & libc::POLLIN != 0, "RGB input disconnected");
+            let n = self.file.read(&mut data).context("read RGB input")?;
+            if n >= 3 && data[0] == rgb::CONTROL && data[1] == port && data[2] == 0 {
+                return rgb::Lighting::parse(&data[..n]);
+            }
+        }
+        bail!("timed out waiting for RGB lighting report on port {port}")
+    }
+
+    pub fn rgb_set(
+        &mut self,
+        port: Option<u8>,
+        color: rgb::Color,
+        brightness: Option<u8>,
+    ) -> Result<Vec<rgb::Lighting>> {
+        let caps = self.rgb_caps()?;
+        caps.require_static()?;
+        let ports: Vec<u8> = match port {
+            Some(p) => {
+                caps.port(p)?;
+                vec![p]
+            }
+            None => (1..=caps.ports).collect(),
+        };
+        // Require an actual lighting response before writing. The broadcast
+        // packet uses the first responding port's current brightness/speed.
+        let first = ports
+            .iter()
+            .find_map(|p| match self.rgb_status(&caps, *p) {
+                Ok(state) => Some(state),
+                Err(e) => {
+                    eprintln!("Port {p}: {e:#}");
+                    None
+                }
+            })
+            .context("no lighting port replied; no color was written")?;
+        let mut packet = first.static_packet(&caps, port, color, brightness)?;
+        self.rgb_output(&mut packet)?;
+        let mut states = Vec::new();
+        for p in ports {
+            match self.rgb_status(&caps, p) {
+                Ok(state) => {
+                    ensure!(
+                        state.matches(color),
+                        "RGB write sent, but readback differs: {state}"
+                    );
+                    states.push(state);
+                }
+                Err(e) => eprintln!("RGB write sent; port {p} readback unavailable: {e:#}"),
+            }
+        }
+        ensure!(
+            !states.is_empty(),
+            "RGB write sent but no port confirmed it"
+        );
+        Ok(states)
+    }
+
     pub fn keepalive(&mut self) -> Result<()> {
         // Only used after verified LCD capability check in streaming session.
         let n = self

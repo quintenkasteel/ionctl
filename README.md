@@ -1,18 +1,19 @@
 # ionctl
 
-Native Rust Linux LCD control for the Cooler Master MasterLiquid 360 Ion
+Native Rust Linux LCD and lighting control for the Cooler Master MasterLiquid 360 Ion
 (USB `2516:0208`). No Wine, proprietary runtime, custom kernel module, firmware
 flashing or cooling control.
 
 **Status:** protocol implementation based on user-supplied device descriptors/readbacks
 and static analysis of official MasterCTRL 1.5.2.246. No physical cooler is available
-in development/CI; device writes are not yet hardware-validated. Streaming requires
-explicit `--experimental`. See [protocol evidence](docs/PROTOCOL.md).
+in development/CI. The owner has physically confirmed LCD streaming, brightness
+and rotation on the Ion; the new ring and fan RGB writes are still awaiting
+physical validation. Streaming and RGB writes require explicit `--experimental`. See [protocol evidence](docs/PROTOCOL.md).
 
 ## Build on Linux (Fish-compatible)
 
 Install Rust using [rustup](https://rustup.rs/) and have a C compiler and
-pkg-config installed (Ubuntu: `sudo apt install build-essential pkg-config`).
+pkg-config and DejaVu fonts installed (Ubuntu: `sudo apt install build-essential pkg-config fonts-dejavu-core`).
 Then:
 
 ```fish
@@ -66,8 +67,12 @@ If a streaming session turns an initially disabled LCD on, it attempts to restor
 the previous mode on normal exit/error/Ctrl-C. Abrupt process termination or
 unplugging can prevent restoration.
 
-The dashboard reads CPU package (Intel coretemp / AMD k10temp) and AMD GPU
-edge temperatures. Missing/ambiguous readings show N/A. Override sensor paths:
+The dashboard reads CPU package (Intel coretemp / AMD k10temp), AMD GPU edge
+temperature, VRAM and load via sysfs, and NVIDIA temperature, VRAM and load via
+`nvidia-smi`. Two discrete GPUs are shown simultaneously; additional GPUs page
+through in pairs. Missing/ambiguous metrics show a dash or N/A. Preview the design
+without hardware using `ionctl dashboard-preview --sample preview.png` (illustrative
+readings) or omit `--sample` for current readings. Override sensor paths:
 
 ```fish
 ionctl display dashboard --experimental --cpu-sensor /sys/class/hwmon/hwmon2/temp1_input --gpu-sensor /sys/class/hwmon/hwmon4/temp1_input
@@ -75,13 +80,33 @@ ionctl display dashboard --experimental --cpu-sensor /sys/class/hwmon/hwmon2/tem
 
 If multiple matching coolers exist, specify `--device /dev/hidrawN`.
 
+### Start the dashboard automatically
+
+```fish
+sudo install -m 644 systemd/ionctl-dashboard.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now ionctl-dashboard
+```
+
+The service defaults to 60° software rotation and 2 FPS. Set
+`ION_ROTATION` in `/etc/default/ionctl-dashboard` to override the angle.
+Stop the service before using any command that opens the cooler.
+
+### RGB lighting
+
+```fish
+sudo systemctl stop ionctl-dashboard; sudo /usr/local/bin/ionctl rgb info; sudo /usr/local/bin/ionctl rgb set 0000FF --experimental; sudo systemctl start ionctl-dashboard
+```
+
+Separate ring/fan control, optional startup service, motherboard/GPU lighting
+and protocol evidence: [RGB integration](docs/rgb.md).
+
 ## Safety and scope
 
 - Only VID/PID 2516:0208 and the exact 344-byte descriptor are allowed.
-- Reads only from LCD feature reports 0x14, 0x15, 0x17, 0x18.
+- Reads limited to LCD feature reports 0x14, 0x15, 0x17, 0x18 and the lighting
+  capabilities/status reports documented in [RGB integration](docs/rgb.md).
 - Writes limited to known LCD mode/brightness/rotation reports and the vendor's
-  explicit keepalive when streaming. No generic command, reset, save, fan,
-  pump or firmware operations.
+  explicit keepalive when streaming; opt-in typed RGB static-color reports.
+  No generic command, reset, save, fan-speed, pump or firmware operations.
 - USB bulk interface 1 must match the observed endpoint descriptor. Interface 2
   (DFU) is never claimed. No kernel-driver detach or USB reset.
 - Never run concurrently with another cooler controller. Check CPU temperatures

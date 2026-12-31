@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use image::{AnimationDecoder, DynamicImage, ImageReader};
-use ionctl::{protocol as p, render, usb::Device};
+use ionctl::{protocol as p, render, rgb, usb::Device};
 use std::{
     fs::File,
     io::BufReader,
@@ -35,6 +35,15 @@ enum Command {
         #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         rotate: f64,
     },
+    /// Render a dashboard preview without connecting to the cooler.
+    DashboardPreview {
+        output: PathBuf,
+        /// Use illustrative dual-GPU metrics rather than the current machine.
+        #[arg(long)]
+        sample: bool,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        rotate: f64,
+    },
     /// Export the binary RGB565 frame for offline inspection.
     Encode {
         input: PathBuf,
@@ -44,6 +53,39 @@ enum Command {
     },
     #[command(subcommand)]
     Display(Display),
+    /// Control the Ion ring and fan LEDs (not fan speed).
+    #[command(subcommand)]
+    Rgb(Rgb),
+}
+#[derive(Subcommand)]
+enum Rgb {
+    /// Read lighting capabilities and current state.
+    Info {
+        #[arg(long, value_enum, default_value_t = Zone::All)]
+        zone: Zone,
+    },
+    /// Set all lighting ports (or one port) to a static hex color.
+    Set {
+        color: rgb::Color,
+        /// Select the ring, the fan ARGB ports, or both.
+        #[arg(long, value_enum, default_value_t = Zone::All)]
+        zone: Zone,
+        /// One-based port number; omit for all ports.
+        #[arg(long)]
+        port: Option<u8>,
+        /// Raw lighting brightness byte; omit to preserve existing brightness.
+        #[arg(long)]
+        brightness: Option<u8>,
+        /// Opt into statically verified, not yet hardware-validated lighting writes.
+        #[arg(long)]
+        experimental: bool,
+    },
+}
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Zone {
+    All,
+    Ring,
+    Fans,
 }
 #[derive(Subcommand)]
 enum Display {
@@ -161,10 +203,7 @@ fn stream(
     let start = Instant::now();
     // If already on, avoid any SET_FEATURE. Do not touch the native rotation,
     // brightness, RGB, fan, pump, save-config or firmware interfaces.
-    eprintln!(
-        "Streaming to {} (Ctrl-C to stop). Hardware validation pending.",
-        device.node.display()
-    );
+    eprintln!("Streaming to {} (Ctrl-C to stop).", device.node.display());
     let result = (|| -> Result<()> {
         if old_mode == 0 {
             hid.set_mode(true)?;
@@ -231,11 +270,94 @@ fn run(cli: Cli) -> Result<()> {
             output,
             rotate,
         } => render::render(&load(&input)?, rotate)?.save(output)?,
+        Command::DashboardPreview {
+            output,
+            sample,
+            rotate,
+        } => {
+            let frame = if sample {
+                render::dashboard_sample()
+            } else {
+                render::dashboard(render::sensor("cpu").as_deref(), None)
+            };
+            render::render(&frame, rotate)?.save(output)?;
+        }
         Command::Encode {
             input,
             output,
             rotate,
         } => std::fs::write(output, make_frame(&load(&input)?, rotate)?)?,
+        Command::Rgb(Rgb::Info { zone }) => {
+            let mut h = Device::select(cli.device.as_deref())?.open()?;
+            let mut success = false;
+            if zone != Zone::Fans {
+                match (|| -> Result<()> {
+                    println!("Ring supported effects: {:?}", h.ring_caps()?);
+                    println!("{}", h.ring_status()?);
+                    Ok(())
+                })() {
+                    Ok(()) => success = true,
+                    Err(e) => eprintln!("Ring: {e:#}"),
+                }
+            }
+            if zone != Zone::Ring {
+                match h.rgb_caps() {
+                    Ok(caps) => {
+                        println!("Fan ARGB {caps:#?}");
+                        for port in 1..=caps.ports {
+                            match h.rgb_status(&caps, port) {
+                                Ok(state) => {
+                                    println!("{state}");
+                                    success = true;
+                                }
+                                Err(e) => eprintln!("Port {port}: {e:#}"),
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("Fan ARGB: {e:#}"),
+                }
+            }
+            ensure!(
+                success,
+                "no requested lighting controller returned a status"
+            );
+        }
+        Command::Rgb(Rgb::Set {
+            color,
+            port,
+            brightness,
+            experimental,
+            zone,
+        }) => {
+            ensure!(
+                experimental,
+                "RGB writes require --experimental until hardware validated"
+            );
+            ensure!(
+                port.is_none() || zone == Zone::Fans,
+                "--port requires --zone fans"
+            );
+            let mut h = Device::select(cli.device.as_deref())?.open()?;
+            let mut errors = Vec::new();
+            if zone != Zone::Fans {
+                match h.ring_set(color, brightness) {
+                    Ok(state) => println!("RGB readback: {state}"),
+                    Err(e) => errors.push(format!("Ring: {e:#}")),
+                }
+            }
+            if zone != Zone::Ring {
+                match h.rgb_set(port, color, brightness) {
+                    Ok(states) => {
+                        for state in states {
+                            println!("RGB readback: {state}");
+                        }
+                    }
+                    Err(e) => errors.push(format!("Fan ARGB: {e:#}")),
+                }
+            }
+            ensure!(errors.is_empty(), "{}", errors.join("\n"));
+            println!("Static {color} confirmed on responding controllers; check physical LEDs.");
+        }
         Command::Display(display) => match display {
             Display::Brightness { percent } => {
                 p::brightness(percent)?;
