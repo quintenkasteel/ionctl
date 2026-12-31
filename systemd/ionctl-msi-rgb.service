@@ -1,0 +1,14 @@
+[Unit]
+Description=MSI MAG Z690 TORPEDO static RGB lighting
+After=systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+Environment=ION_RGB_COLOR=0000FF
+EnvironmentFile=-/etc/default/ionctl-rgb
+ExecStart=/usr/local/libexec/ionctl-msi-rgb
+RemainAfterExit=yes
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target
