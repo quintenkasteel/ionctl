@@ -6,8 +6,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 Environment=ION_ROTATION=60
+Environment=ION_RGB_ARGS=
 EnvironmentFile=-/etc/default/ionctl-dashboard
-ExecStart=/usr/local/bin/ionctl display dashboard --rotate ${ION_ROTATION} --experimental --fps 2
+ExecStart=/usr/local/bin/ionctl display dashboard --rotate ${ION_ROTATION} --experimental --fps 2 $ION_RGB_ARGS
 Restart=always
 RestartSec=5
 KillSignal=SIGINT

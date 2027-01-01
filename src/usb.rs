@@ -156,6 +156,18 @@ impl Device {
         Ok(Bulk { handle: h })
     }
 }
+/// Cached, capability-checked static lighting settings for a live session.
+pub struct FanRgb {
+    caps: rgb::Caps,
+    port: Option<u8>,
+    settings: rgb::StaticSettings,
+}
+
+pub struct RingRgb {
+    effects: Vec<u8>,
+    state: rgb::Ring,
+}
+
 pub struct Hid {
     file: File,
 }
@@ -231,14 +243,35 @@ impl Hid {
         rgb::Ring::parse(&data)
     }
 
-    pub fn ring_set(&self, color: rgb::Color, brightness: Option<u8>) -> Result<rgb::Ring> {
+    pub fn prepare_ring_rgb(&self) -> Result<RingRgb> {
         let effects = self.ring_caps()?;
-        let current = self.ring_status()?;
-        let mut packet = current.static_packet(&effects, color, brightness)?;
+        ensure!(
+            effects.contains(&rgb::STATIC),
+            "ring does not advertise static RGB"
+        );
+        let state = self.ring_status()?;
+        Ok(RingRgb { effects, state })
+    }
+
+    pub fn ring_rgb_write(
+        &self,
+        control: &RingRgb,
+        color: rgb::Color,
+        brightness: Option<u8>,
+    ) -> Result<()> {
+        let mut packet = control
+            .state
+            .static_packet(&control.effects, color, brightness)?;
         let n = self
             .ioctl(0x06, 3, &mut packet)
             .context("set ring lighting feature")?;
         ensure!(n == packet.len(), "short ring lighting write: {n}");
+        Ok(())
+    }
+
+    pub fn ring_set(&self, color: rgb::Color, brightness: Option<u8>) -> Result<rgb::Ring> {
+        let control = self.prepare_ring_rgb()?;
+        self.ring_rgb_write(&control, color, brightness)?;
         let mut last = self.ring_status()?;
         // Allow firmware a brief settling period before declaring a mismatch.
         if !last.matches(color) {
@@ -279,12 +312,16 @@ impl Hid {
         Ok(())
     }
 
-    pub fn rgb_status(&mut self, caps: &rgb::Caps, port: u8) -> Result<rgb::Lighting> {
-        let mut request = rgb::query(caps, port)?;
+    /// Return None only on a reply timeout, not on transfer or decoding errors.
+    fn rgb_query(&mut self, mut request: [u8; 4]) -> Result<Option<rgb::Lighting>> {
+        ensure!(
+            request[0] == rgb::REQUEST && request[3] == 7,
+            "unexpected RGB query"
+        );
         self.rgb_output(&mut request)?;
         let deadline = Instant::now() + Duration::from_secs(2);
-        // Interrupt inputs can include other reports. Read only the matching
-        // lighting response, bounding the wait even on unsolicited telemetry.
+        // Interrupt inputs can include other reports. Match the lighting
+        // response's two address bytes, as MasterCTRL does.
         let mut data = [0u8; 256];
         while Instant::now() < deadline {
             let ms = deadline
@@ -309,11 +346,89 @@ impl Hid {
             }
             ensure!(fd.revents & libc::POLLIN != 0, "RGB input disconnected");
             let n = self.file.read(&mut data).context("read RGB input")?;
-            if n >= 3 && data[0] == rgb::CONTROL && data[1] == port && data[2] == 0 {
-                return rgb::Lighting::parse(&data[..n]);
+            if n >= 3 && data[0] == rgb::CONTROL {
+                if data[1..3] == request[1..3] {
+                    return Ok(Some(rgb::Lighting::parse(&data[..n])?));
+                }
+                eprintln!(
+                    "Received RGB status for address {:02X}/{:02X}, requested {:02X}/{:02X}",
+                    data[1], data[2], request[1], request[2]
+                );
             }
         }
-        bail!("timed out waiting for RGB lighting report on port {port}")
+        Ok(None)
+    }
+
+    pub fn rgb_status(&mut self, caps: &rgb::Caps, port: u8) -> Result<rgb::Lighting> {
+        self.rgb_query(rgb::query(caps, port)?)?
+            .with_context(|| format!("timed out waiting for RGB lighting report on port {port}"))
+    }
+
+    // Global requests use the vendor's logical FF/FF address and its wire
+    // broadcast address, then fall back to individual advertised ports.
+    fn rgb_read_target(
+        &mut self,
+        caps: &rgb::Caps,
+        port: Option<u8>,
+    ) -> Result<Option<rgb::Lighting>> {
+        if let Some(port) = port {
+            return self.rgb_query(rgb::query(caps, port)?);
+        }
+        for request in [rgb::query_all(), rgb::query_broadcast(caps)] {
+            if let Some(state) = self.rgb_query(request)? {
+                return Ok(Some(state));
+            }
+        }
+        for port in 1..=caps.ports {
+            if let Some(state) = self.rgb_query(rgb::query(caps, port)?)? {
+                return Ok(Some(state));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn rgb_global_status(&mut self, caps: &rgb::Caps) -> Result<Option<rgb::Lighting>> {
+        self.rgb_read_target(caps, None)
+    }
+
+    pub fn prepare_fan_rgb(&mut self, port: Option<u8>) -> Result<FanRgb> {
+        let caps = self.rgb_caps()?;
+        caps.require_static()?;
+        if let Some(port) = port {
+            caps.port(port)?;
+        }
+        eprintln!(
+            "Fan ARGB capabilities: {} port(s), effects {:02X?}",
+            caps.ports, caps.effects
+        );
+        let settings = match self.rgb_read_target(&caps, port)? {
+            Some(state) => rgb::StaticSettings::from(&state),
+            None => {
+                eprintln!(
+                    "Fan ARGB status unavailable; using capability-checked static defaults (brightness 255, speed 1, LED size 8)."
+                );
+                rgb::StaticSettings::default()
+            }
+        };
+        Ok(FanRgb {
+            caps,
+            port,
+            settings,
+        })
+    }
+
+    pub fn fan_rgb_write(
+        &self,
+        control: &FanRgb,
+        color: rgb::Color,
+        brightness: Option<u8>,
+    ) -> Result<()> {
+        self.rgb_output(&mut control.settings.packet(
+            &control.caps,
+            control.port,
+            color,
+            brightness,
+        )?)
     }
 
     pub fn rgb_set(
@@ -321,48 +436,19 @@ impl Hid {
         port: Option<u8>,
         color: rgb::Color,
         brightness: Option<u8>,
-    ) -> Result<Vec<rgb::Lighting>> {
-        let caps = self.rgb_caps()?;
-        caps.require_static()?;
-        let ports: Vec<u8> = match port {
-            Some(p) => {
-                caps.port(p)?;
-                vec![p]
-            }
-            None => (1..=caps.ports).collect(),
-        };
-        // Require an actual lighting response before writing. The broadcast
-        // packet uses the first responding port's current brightness/speed.
-        let first = ports
-            .iter()
-            .find_map(|p| match self.rgb_status(&caps, *p) {
-                Ok(state) => Some(state),
-                Err(e) => {
-                    eprintln!("Port {p}: {e:#}");
-                    None
-                }
-            })
-            .context("no lighting port replied; no color was written")?;
-        let mut packet = first.static_packet(&caps, port, color, brightness)?;
-        self.rgb_output(&mut packet)?;
-        let mut states = Vec::new();
-        for p in ports {
-            match self.rgb_status(&caps, p) {
-                Ok(state) => {
-                    ensure!(
-                        state.matches(color),
-                        "RGB write sent, but readback differs: {state}"
-                    );
-                    states.push(state);
-                }
-                Err(e) => eprintln!("RGB write sent; port {p} readback unavailable: {e:#}"),
-            }
+    ) -> Result<Option<rgb::Lighting>> {
+        let control = self.prepare_fan_rgb(port)?;
+        self.fan_rgb_write(&control, color, brightness)?;
+        eprintln!("Fan ARGB static color {color} sent via HID output.");
+        std::thread::sleep(Duration::from_millis(150));
+        let state = self.rgb_read_target(&control.caps, port)?;
+        if let Some(state) = &state {
+            ensure!(
+                state.matches(color),
+                "RGB write sent, but readback differs: {state}"
+            );
         }
-        ensure!(
-            !states.is_empty(),
-            "RGB write sent but no port confirmed it"
-        );
-        Ok(states)
+        Ok(state)
     }
 
     pub fn keepalive(&mut self) -> Result<()> {

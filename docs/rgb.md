@@ -11,8 +11,9 @@ The exact MasterCTRL 1.5.2.246 CMAgent.exe identified in
 lighting controllers** on HID usage page FFFD, independent of cooling and LCD
 reports. The product-specific capability construction for PID 0208 marks the
 general lighting housing as a **ring** (0x14034b310–0x14034b430). The ARGB
-controller handles downstream lighting ports. Actual fan/ring assignments and
-Linux readbacks must still be confirmed on physical hardware.
+controller handles downstream lighting ports. The owner confirmed the ring report readback (static effect 03, brightness 255,
+color 0000FF). The fan controller advertised one port but port 1 returned no
+lighting response on Linux. Fan LEDs still need physical validation.
 
 | Report | Usage / collection | Length incl. ID | Transfer / meaning |
 |---|---|---:|---|
@@ -36,10 +37,15 @@ All offsets are zero-based, including the report ID.
   then 18 zero bytes. For the vendor's all-port operation, port is 00 on
   multi-port controllers and FF on single-port controllers; device is 00.
   Explicit physical ports are 1-based. The vendor queries each port using
-  the four-byte packet `11 port 00 07` and receives report 10.
+  the four-byte packet `11 port 00 07` and receives report 10. For an
+  all-device action MasterCTRL passes FF/FF to its high-level setter, which
+  first calls the getter with the same arguments; the driver also tries the
+  wire broadcast address as a read-only diagnostic.
 - Speed, brightness and LED size are taken from the current lighting state
-  (ARGB substitutes LED size 8 for zero, matching the vendor). Optional
-  brightness is a raw 0–255 lighting intensity, not cooling speed. The
+  (ARGB substitutes LED size 8 for zero, matching the vendor). If no ARGB
+  lighting status arrives, static writes use defaults speed 1, brightness 255,
+  LED size 8, after exact VID/PID, descriptor and static capability validation.
+  Optional brightness is a raw 0–255 lighting intensity, not cooling speed. The
   direction and color mode are 01 (left-to-right, custom respectively).
 - The ring uses control SET_REPORT(Feature), wValue 0309; ARGB uses control
   SET_REPORT(Output), wValue 0210/0211. Both use bmRequestType 21, bRequest 09,
@@ -62,6 +68,8 @@ Addresses are VAs in the identified CMAgent.exe (base 0x140000000).
 | 0x14004eb00–0x14004f953 | ARGB lighting state read and field extraction |
 | 0x14004f970–0x140050339 | ARGB lighting setter and all-port mapping |
 | 0x140054750–0x140054790 | Lighting query subtype 07 |
+| 0x140065364–0x14006538b | All-device setter uses FF/FF |
+| 0x140054a0d–0x140054a86 | Setter initializes a state buffer and calls getter; does not abort if getter returns false |
 | 0x1400506dd–0x14005076c | Four-byte query packet construction |
 | 0x140397470–0x140397524 | Static effect string mapping to 03 |
 | 0x14018c460–0x14018c59c | Hex color components in source order |
@@ -84,8 +92,51 @@ prove the LEDs visibly changed. If necessary test either zone individually:
 `ionctl rgb set 0000FF --zone ring --experimental` or
 `ionctl rgb set 0000FF --zone fans --experimental`. Use `--port N` with
 `--zone fans` to test an individual advertised ARGB port.
-The driver refuses to write when its capability or state read fails.
-Report the full output if a controller fails or the lighting is unchanged.
+The driver refuses writes if capabilities are missing or static mode is not
+listed. The ring still requires a valid state read. Fan timeout (but not an
+I/O or malformed report error) permits the vendor-shaped static packet to be
+sent under the already-required experimental flag. Without a subsequent
+readback the CLI reports the transfer as sent, not confirmed. Report the full
+output if the lighting is unchanged.
+
+## CPU-temperature lighting
+
+Run the dashboard and lighting on the same exclusively locked HID connection:
+
+```fish
+sudo systemctl stop ionctl-dashboard; sudo /usr/local/bin/ionctl display dashboard --rotate 60 --experimental --fps 2 --cpu-rgb
+```
+
+The temperature color is interpolated from blue (<=40°C), cyan (55°C),
+amber (70°C) to red (>=85°C). It samples the same CPU package sensor as the
+dashboard every five seconds, ignores fluctuations smaller than 2°C between
+the endpoints and sends only changed colors. If the reading is absent or
+invalid, the LEDs use black, not a misleading cold color. This is an
+indicator, not a fan-speed or pump controller. Lighting failures do not stop
+LCD telemetry. Initial capability/status queries run once; updates reuse
+the validated lighting settings.
+
+Choose specific LEDs with `--rgb-zone ring` or `--rgb-zone fans`, and
+optionally set `--rgb-brightness 128` (0–255). If the broadcast lighting
+write is accepted but does not visibly change the fans, test the individual
+port using `rgb set 0000FF --zone fans --port 1 --experimental`; if that works,
+use `--cpu-rgb --rgb-port 1` for the live dashboard. The OpenRGB motherboard/GPU
+service stays static; the live loop controls only the Ion lighting reports.
+
+For boot persistence install the updated dashboard service, then add a
+systemd drop-in to opt in:
+
+```fish
+sudo install -m 644 systemd/ionctl-dashboard.service /etc/systemd/system/ && sudo mkdir -p /etc/systemd/system/ionctl-dashboard.service.d && printf '[Service]\nEnvironment=ION_RGB_ARGS=--cpu-rgb\n' | sudo tee /etc/systemd/system/ionctl-dashboard.service.d/cpu-rgb.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart ionctl-dashboard
+```
+
+If the previous experimental standalone cooler RGB service was enabled,
+disable it to avoid a redundant static color at boot:
+`sudo systemctl disable ionctl-cooler-rgb`.
+To disable CPU lighting, remove the drop-in and reload/restart the dashboard.
+Check logs with `journalctl -u ionctl-dashboard -b --no-pager`.
+
+Fan speed recommendation: [cooling research](cooling.md).
 
 ## Automatic startup
 

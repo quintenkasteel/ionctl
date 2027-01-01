@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use image::{AnimationDecoder, DynamicImage, ImageReader};
-use ionctl::{protocol as p, render, rgb, usb::Device};
+use ionctl::{
+    protocol as p, render, rgb,
+    usb::{Device, FanRgb, Hid, RingRgb},
+};
 use std::{
     fs::File,
     io::BufReader,
@@ -53,6 +56,12 @@ enum Command {
     },
     #[command(subcommand)]
     Display(Display),
+    /// Display a read-only recommended radiator fan curve.
+    FanCurve {
+        /// CPU temperature in Celsius (omit to show curve only).
+        #[arg(long, allow_hyphen_values = true)]
+        temperature: Option<f64>,
+    },
     /// Control the Ion ring and fan LEDs (not fan speed).
     #[command(subcommand)]
     Rgb(Rgb),
@@ -73,7 +82,7 @@ enum Rgb {
         /// One-based port number; omit for all ports.
         #[arg(long)]
         port: Option<u8>,
-        /// Raw lighting brightness byte; omit to preserve existing brightness.
+        /// Raw lighting brightness byte; preserve current value, or use 255 if fan state is unavailable.
         #[arg(long)]
         brightness: Option<u8>,
         /// Opt into statically verified, not yet hardware-validated lighting writes.
@@ -119,6 +128,18 @@ enum Display {
         cpu_sensor: Option<PathBuf>,
         #[arg(long)]
         gpu_sensor: Option<PathBuf>,
+        /// Change cooler lighting with CPU package temperature (blue to red).
+        #[arg(long)]
+        cpu_rgb: bool,
+        /// Choose which cooler LEDs follow CPU temperature.
+        #[arg(long, value_enum, default_value_t = Zone::All)]
+        rgb_zone: Zone,
+        /// Address an individual fan ARGB port instead of the broadcast.
+        #[arg(long, requires = "cpu_rgb")]
+        rgb_port: Option<u8>,
+        /// Override lighting brightness (0-255). Does not control cooling.
+        #[arg(long, requires = "cpu_rgb")]
+        rgb_brightness: Option<u8>,
         #[command(flatten)]
         options: Stream,
     },
@@ -181,9 +202,102 @@ fn gif_frames(path: &PathBuf, angle: f64) -> Result<Vec<Frame>> {
     ensure!(!frames.is_empty(), "GIF has no frames");
     Ok(frames)
 }
+struct TemperatureOptions {
+    sensor: Option<PathBuf>,
+    zone: Zone,
+    port: Option<u8>,
+    brightness: Option<u8>,
+}
+
+struct TemperatureLighting {
+    options: TemperatureOptions,
+    ring: Option<RingRgb>,
+    fans: Option<FanRgb>,
+    last_ring: Option<rgb::Color>,
+    last_fans: Option<rgb::Color>,
+    tracker: rgb::TemperatureTracker,
+    next_update: Instant,
+}
+impl TemperatureLighting {
+    fn new(hid: &mut Hid, options: TemperatureOptions) -> Self {
+        let ring = if options.zone != Zone::Fans {
+            match hid.prepare_ring_rgb() {
+                Ok(control) => Some(control),
+                Err(e) => {
+                    eprintln!("CPU RGB: ring unavailable: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let fans = if options.zone != Zone::Ring {
+            match hid.prepare_fan_rgb(options.port) {
+                Ok(control) => Some(control),
+                Err(e) => {
+                    eprintln!("CPU RGB: fan ARGB unavailable: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        eprintln!("CPU RGB: blue <=40°C, cyan 55°C, amber 70°C, red >=85°C; 5s update interval.");
+        Self {
+            options,
+            ring,
+            fans,
+            last_ring: None,
+            last_fans: None,
+            tracker: rgb::TemperatureTracker::default(),
+            next_update: Instant::now(),
+        }
+    }
+    fn update(&mut self, hid: &Hid) {
+        if Instant::now() < self.next_update {
+            return;
+        }
+        self.next_update = Instant::now() + Duration::from_secs(5);
+        let temp = render::temp(self.options.sensor.as_deref());
+        let color = self.tracker.color(temp);
+        // Missing sensor: black, never fake a cold reading.
+        let mut changed = false;
+        if let Some(ring) = &self.ring
+            && self.last_ring != Some(color)
+        {
+            match hid.ring_rgb_write(ring, color, self.options.brightness) {
+                Ok(()) => {
+                    self.last_ring = Some(color);
+                    changed = true;
+                }
+                Err(e) => eprintln!("CPU RGB ring update failed: {e:#}"),
+            }
+        }
+        if let Some(fans) = &self.fans
+            && self.last_fans != Some(color)
+        {
+            match hid.fan_rgb_write(fans, color, self.options.brightness) {
+                Ok(()) => {
+                    self.last_fans = Some(color);
+                    changed = true;
+                }
+                Err(e) => eprintln!("CPU RGB fan update failed: {e:#}"),
+            }
+        }
+        if changed {
+            if let Some(t) = temp.filter(|t| rgb::temperature_color(*t).is_some()) {
+                eprintln!("CPU RGB: {t:.1}°C -> {color} (lighting command sent)");
+            } else {
+                eprintln!("CPU RGB: CPU sensor unavailable; lighting set to black");
+            }
+        }
+    }
+}
+
 fn stream(
     device: &Device,
     options: &Stream,
+    cpu_lighting: Option<TemperatureOptions>,
     mut frame: impl FnMut(Duration) -> Result<Vec<u8>>,
 ) -> Result<()> {
     ensure!(
@@ -200,9 +314,12 @@ fn stream(
     let flag = running.clone();
     ctrlc::set_handler(move || flag.store(false, Ordering::Relaxed))?;
     let interval = Duration::from_secs_f64(1.0 / options.fps as f64);
+    // A single locked HID session owns both the light and LCD. The RGB initial
+    // queries run once; subsequent temperature updates only send changed colors.
+    let mut lighting = cpu_lighting.map(|opts| TemperatureLighting::new(&mut hid, opts));
     let start = Instant::now();
-    // If already on, avoid any SET_FEATURE. Do not touch the native rotation,
-    // brightness, RGB, fan, pump, save-config or firmware interfaces.
+    // Never touch native rotation, LCD brightness, fan speed, pump, saving or
+    // firmware. RGB is only changed when explicitly requested.
     eprintln!("Streaming to {} (Ctrl-C to stop).", device.node.display());
     let result = (|| -> Result<()> {
         if old_mode == 0 {
@@ -216,6 +333,9 @@ fn stream(
             if last_alive.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 hid.keepalive()?;
                 last_alive = Some(Instant::now());
+            }
+            if let Some(lighting) = &mut lighting {
+                lighting.update(&hid);
             }
             let pixels = frame(start.elapsed())?;
             p::send_frame(&mut bulk, &pixels)?;
@@ -287,6 +407,19 @@ fn run(cli: Cli) -> Result<()> {
             output,
             rotate,
         } => std::fs::write(output, make_frame(&load(&input)?, rotate)?)?,
+        Command::FanCurve { temperature } => {
+            println!("Suggested radiator PWM curve (advisory only; no hardware commands):");
+            for (t, pwm) in ionctl::cooling::FAN_CURVE {
+                println!("{t:>3.0} °C  {pwm:>3.0}% PWM");
+            }
+            if let Some(t) = temperature {
+                let pwm = ionctl::cooling::recommended_pwm(t).context("invalid CPU temperature")?;
+                println!("{t:.1} °C -> {pwm:.0}% suggested PWM");
+            }
+            println!(
+                "Verify actual RPM and sustained CPU temperatures; keep firmware/BIOS cooling enabled."
+            );
+        }
         Command::Rgb(Rgb::Info { zone }) => {
             let mut h = Device::select(cli.device.as_deref())?.open()?;
             let mut success = false;
@@ -304,14 +437,13 @@ fn run(cli: Cli) -> Result<()> {
                 match h.rgb_caps() {
                     Ok(caps) => {
                         println!("Fan ARGB {caps:#?}");
-                        for port in 1..=caps.ports {
-                            match h.rgb_status(&caps, port) {
-                                Ok(state) => {
-                                    println!("{state}");
-                                    success = true;
-                                }
-                                Err(e) => eprintln!("Port {port}: {e:#}"),
+                        success = true;
+                        match h.rgb_global_status(&caps) {
+                            Ok(Some(state)) => println!("{state}"),
+                            Ok(None) => {
+                                eprintln!("Fan ARGB status unavailable (capabilities confirmed)")
                             }
+                            Err(e) => eprintln!("Fan ARGB status: {e:#}"),
                         }
                     }
                     Err(e) => eprintln!("Fan ARGB: {e:#}"),
@@ -347,16 +479,17 @@ fn run(cli: Cli) -> Result<()> {
             }
             if zone != Zone::Ring {
                 match h.rgb_set(port, color, brightness) {
-                    Ok(states) => {
-                        for state in states {
-                            println!("RGB readback: {state}");
-                        }
-                    }
+                    Ok(Some(state)) => println!("RGB readback: {state}"),
+                    Ok(None) => eprintln!(
+                        "Fan ARGB color sent, but no status readback. Verify the physical LEDs."
+                    ),
                     Err(e) => errors.push(format!("Fan ARGB: {e:#}")),
                 }
             }
             ensure!(errors.is_empty(), "{}", errors.join("\n"));
-            println!("Static {color} confirmed on responding controllers; check physical LEDs.");
+            println!(
+                "Static {color} requested; verify physical LEDs. See individual readback results above."
+            );
         }
         Command::Display(display) => match display {
             Display::Brightness { percent } => {
@@ -381,9 +514,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             Display::Image { input, options } => {
                 let pixels = make_frame(&load(&input)?, options.rotate)?;
-                stream(&Device::select(cli.device.as_deref())?, &options, |_| {
-                    Ok(pixels.clone())
-                })?;
+                stream(
+                    &Device::select(cli.device.as_deref())?,
+                    &options,
+                    None,
+                    |_| Ok(pixels.clone()),
+                )?;
             }
             Display::Gif { input, options } => {
                 let frames = gif_frames(&input, options.rotate)?;
@@ -391,6 +527,7 @@ fn run(cli: Cli) -> Result<()> {
                 stream(
                     &Device::select(cli.device.as_deref())?,
                     &options,
+                    None,
                     |elapsed| {
                         let mut t =
                             Duration::from_secs_f64(elapsed.as_secs_f64() % total.as_secs_f64());
@@ -407,8 +544,16 @@ fn run(cli: Cli) -> Result<()> {
             Display::Dashboard {
                 cpu_sensor,
                 gpu_sensor,
+                cpu_rgb,
+                rgb_zone,
+                rgb_port,
+                rgb_brightness,
                 options,
             } => {
+                ensure!(
+                    rgb_port.is_none() || rgb_zone != Zone::Ring,
+                    "--rgb-port selects the fan ARGB port, not the ring"
+                );
                 let cpu = cpu_sensor.or_else(|| render::sensor("cpu"));
                 let gpu = gpu_sensor.or_else(|| render::sensor("gpu"));
                 eprintln!("CPU sensor: {cpu:?}; GPU sensor: {gpu:?} (N/A if not found)");
@@ -416,6 +561,12 @@ fn run(cli: Cli) -> Result<()> {
                 stream(
                     &Device::select(cli.device.as_deref())?,
                     &options,
+                    cpu_rgb.then(|| TemperatureOptions {
+                        sensor: cpu.clone(),
+                        zone: rgb_zone,
+                        port: rgb_port,
+                        brightness: rgb_brightness,
+                    }),
                     |elapsed| {
                         let n = elapsed.as_secs();
                         if cached.as_ref().is_none_or(|(last, _)| *last != n) {

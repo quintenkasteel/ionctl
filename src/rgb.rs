@@ -86,6 +86,129 @@ pub fn query(caps: &Caps, port: u8) -> Result<[u8; 4]> {
     Ok([REQUEST, port, 0, 7])
 }
 
+/// The vendor's high-level all-device action queries FF/FF before writing.
+pub fn query_all() -> [u8; 4] {
+    [REQUEST, 0xff, 0xff, 7]
+}
+
+/// Some single-port firmware only responds to the wire broadcast address.
+pub fn query_broadcast(caps: &Caps) -> [u8; 4] {
+    [REQUEST, if caps.ports > 1 { 0 } else { 0xff }, 0, 7]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticSettings {
+    pub speed: u8,
+    pub brightness: u8,
+    pub led_size: u8,
+}
+
+impl Default for StaticSettings {
+    fn default() -> Self {
+        // Vendor advertises speed 1..10, brightness 0..255,
+        // and substitutes LED size 8 for zero. These are lighting settings.
+        Self {
+            speed: 1,
+            brightness: 255,
+            led_size: 8,
+        }
+    }
+}
+
+impl StaticSettings {
+    pub fn packet(
+        self,
+        caps: &Caps,
+        port: Option<u8>,
+        color: Color,
+        brightness: Option<u8>,
+    ) -> Result<[u8; CONTROL_LEN]> {
+        caps.require_static()?;
+        let target = match port {
+            Some(p) => {
+                caps.port(p)?;
+                p
+            }
+            None if caps.ports > 1 => 0,
+            None => 0xff,
+        };
+        let mut raw = [0; CONTROL_LEN];
+        raw[..10].copy_from_slice(&[
+            CONTROL,
+            target,
+            0,
+            STATIC,
+            1,
+            1,
+            self.speed,
+            brightness.unwrap_or(self.brightness),
+            if self.led_size == 0 { 8 } else { self.led_size },
+            1,
+        ]);
+        raw[10..13].copy_from_slice(&color.0);
+        Ok(raw)
+    }
+}
+
+/// A measured CPU package temperature maps to a decorative lighting color.
+/// No cooling controls are changed and these are not CPU safety limits.
+pub const TEMPERATURE_COLORS: [(f64, Color); 4] = [
+    (40.0, Color([0, 0, 255])),
+    (55.0, Color([0, 255, 255])),
+    (70.0, Color([255, 160, 0])),
+    (85.0, Color([255, 0, 0])),
+];
+
+pub fn temperature_color(celsius: f64) -> Option<Color> {
+    if !celsius.is_finite() || !(-20.0..=150.0).contains(&celsius) {
+        return None;
+    }
+    if celsius <= TEMPERATURE_COLORS[0].0 {
+        return Some(TEMPERATURE_COLORS[0].1);
+    }
+    for pair in TEMPERATURE_COLORS.windows(2) {
+        let [(lo, a), (hi, b)] = pair else {
+            unreachable!()
+        };
+        if celsius <= *hi {
+            let t = (celsius - lo) / (hi - lo);
+            return Some(Color(std::array::from_fn(|i| {
+                (f64::from(a.0[i]) * (1.0 - t) + f64::from(b.0[i]) * t).round() as u8
+            })));
+        }
+    }
+    Some(TEMPERATURE_COLORS[3].1)
+}
+
+/// Quantize small fluctuations; loss of valid telemetry is shown as black, not cold blue.
+#[derive(Default)]
+pub struct TemperatureTracker {
+    last: Option<f64>,
+}
+
+impl TemperatureTracker {
+    pub fn color(&mut self, temperature: Option<f64>) -> Color {
+        let Some(t) = temperature.filter(|t| temperature_color(*t).is_some()) else {
+            self.last = None;
+            return Color([0, 0, 0]);
+        };
+        // Always respect the end points, but suppress ±1°C oscillation in between.
+        let t = if t <= 40.0 || t >= 85.0 {
+            t
+        } else if let Some(last) = self.last {
+            if (t - last).abs() < 2.0 && last > 40.0 && last < 85.0 {
+                last
+            } else {
+                t
+            }
+        } else {
+            t
+        };
+        self.last = Some(t);
+        temperature_color(t).unwrap_or(Color([0, 0, 0]))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lighting {
     pub port: u8,
@@ -130,7 +253,7 @@ impl Lighting {
     }
 
     /// Construct only the known static effect. Preserve the existing speed and
-    /// LED size; brightness defaults to its current value, never a guessed maximum.
+    /// LED size; brightness defaults to its current value.
     /// No persistence, firmware or cooling commands are encoded here.
     pub fn static_packet(
         &self,
@@ -139,32 +262,17 @@ impl Lighting {
         color: Color,
         brightness: Option<u8>,
     ) -> Result<[u8; CONTROL_LEN]> {
-        caps.require_static()?;
-        let target = match port {
-            Some(p) => {
-                caps.port(p)?;
-                p
-            }
-            // MasterCTRL's all-port mapping: port 0 on multi-port controllers,
-            // 0xff on single-port controllers; device byte is always 0.
-            None if caps.ports > 1 => 0,
-            None => 0xff,
-        };
-        let mut raw = [0; CONTROL_LEN];
-        raw[..10].copy_from_slice(&[
-            CONTROL,
-            target,
-            0,
-            STATIC,
-            1,
-            1,
-            self.speed,
-            brightness.unwrap_or(self.brightness),
-            if self.led_size == 0 { 8 } else { self.led_size },
-            1,
-        ]);
-        raw[10..13].copy_from_slice(&color.0);
-        Ok(raw)
+        StaticSettings::from(self).packet(caps, port, color, brightness)
+    }
+}
+
+impl From<&Lighting> for StaticSettings {
+    fn from(value: &Lighting) -> Self {
+        Self {
+            speed: value.speed,
+            brightness: value.brightness,
+            led_size: value.led_size,
+        }
     }
 }
 
@@ -217,6 +325,46 @@ mod tests {
                 .unwrap()[1],
             2
         );
+    }
+    #[test]
+    fn fallback_broadcast_packet() {
+        let p = StaticSettings::default()
+            .packet(&caps(1), None, Color([0, 0, 255]), None)
+            .unwrap();
+        assert_eq!(&p[..13], &[0x10, 0xff, 0, 3, 1, 1, 1, 255, 8, 1, 0, 0, 255]);
+        assert_eq!(&p[13..], &[0; 18]);
+        assert_eq!(query_all(), [0x11, 0xff, 0xff, 7]);
+        assert_eq!(query_broadcast(&caps(1)), [0x11, 0xff, 0, 7]);
+        assert_eq!(query_broadcast(&caps(4)), [0x11, 0, 0, 7]);
+        assert!(
+            StaticSettings::default()
+                .packet(
+                    &Caps {
+                        ports: 1,
+                        effects: vec![5]
+                    },
+                    None,
+                    Color([0, 0, 255]),
+                    None
+                )
+                .is_err()
+        );
+    }
+    #[test]
+    fn temperature_colors_and_hysteresis() {
+        assert_eq!(temperature_color(30.0), Some(Color([0, 0, 255])));
+        for (t, c) in TEMPERATURE_COLORS {
+            assert_eq!(temperature_color(t), Some(c));
+        }
+        assert_eq!(temperature_color(100.0), Some(Color([255, 0, 0])));
+        assert_eq!(temperature_color(f64::NAN), None);
+        assert_eq!(temperature_color(151.0), None);
+        let mut tracker = TemperatureTracker::default();
+        let c = tracker.color(Some(60.0));
+        assert_eq!(tracker.color(Some(61.0)), c);
+        assert_ne!(tracker.color(Some(63.0)), c);
+        assert_eq!(tracker.color(None), Color([0, 0, 0]));
+        assert_eq!(tracker.color(Some(33.0)), Color([0, 0, 255]));
     }
     #[test]
     fn validation() {

@@ -84,3 +84,21 @@ fn rgb_validation_and_preview() {
     assert_ne!(*img.get_pixel(240, 240), Rgb([0, 0, 0]));
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn cooling_curve_and_cpu_rgb_cli() {
+    let cli = env!("CARGO_BIN_EXE_ionctl");
+    let out = Command::new(cli)
+        .args(["fan-curve", "--temperature", "70"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("70.0 °C -> 67%"));
+    let out = Command::new(cli)
+        .args(["display", "dashboard", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--cpu-rgb"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--rgb-zone"));
+}

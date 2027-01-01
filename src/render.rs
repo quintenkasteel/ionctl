@@ -137,7 +137,7 @@ fn text(img: &mut RgbImage, value: &str, center: u32, baseline: u32, size: f32, 
         );
     }
 }
-fn temp(path: Option<&Path>) -> Option<f64> {
+pub fn temp(path: Option<&Path>) -> Option<f64> {
     fs::read_to_string(path?)
         .ok()?
         .trim()

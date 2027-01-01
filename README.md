@@ -7,8 +7,8 @@ flashing or cooling control.
 **Status:** protocol implementation based on user-supplied device descriptors/readbacks
 and static analysis of official MasterCTRL 1.5.2.246. No physical cooler is available
 in development/CI. The owner has physically confirmed LCD streaming, brightness
-and rotation on the Ion; the new ring and fan RGB writes are still awaiting
-physical validation. Streaming and RGB writes require explicit `--experimental`. See [protocol evidence](docs/PROTOCOL.md).
+and rotation on the Ion; ring RGB responds with the requested static color
+and fan ARGB is awaiting physical validation. Streaming and RGB writes require explicit `--experimental`. See [protocol evidence](docs/PROTOCOL.md).
 
 ## Build on Linux (Fish-compatible)
 
@@ -96,8 +96,11 @@ Stop the service before using any command that opens the cooler.
 sudo systemctl stop ionctl-dashboard; sudo /usr/local/bin/ionctl rgb info; sudo /usr/local/bin/ionctl rgb set 0000FF --experimental; sudo systemctl start ionctl-dashboard
 ```
 
-Separate ring/fan control, optional startup service, motherboard/GPU lighting
-and protocol evidence: [RGB integration](docs/rgb.md).
+Separate ring/fan control, CPU-temperature color gradient, optional startup
+service, motherboard/GPU lighting and protocol evidence: [RGB integration](docs/rgb.md).
+Run `ionctl display dashboard --rotate 60 --experimental --cpu-rgb` to
+link the cooler lighting to CPU temperature. Read-only radiator fan curve
+recommendations: [cooling research](docs/cooling.md), `ionctl fan-curve`.
 
 ## Safety and scope
 
