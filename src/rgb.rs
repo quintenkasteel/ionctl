@@ -219,17 +219,21 @@ impl Fader {
         }
     }
 
-    pub fn step(&mut self, temperature: Option<f64>, dt: Duration) -> Color {
+    /// Follow the temperature and return its color, before fading.
+    pub fn track(&mut self, temperature: Option<f64>, dt: Duration) -> Color {
         self.temperature = temperature
             .filter(|t| temperature_color(*t).is_some())
             .map(|t| match self.temperature {
                 Some(last) => approach(last, t, dt, self.smoothing),
                 None => t,
             });
-        let target = self
-            .temperature
+        self.temperature
             .and_then(temperature_color)
-            .unwrap_or(Color([0, 0, 0]));
+            .unwrap_or(Color([0, 0, 0]))
+    }
+
+    /// Move the shown color towards a target.
+    pub fn fade(&mut self, target: Color, dt: Duration) -> Color {
         for (shown, to) in self.shown.iter_mut().zip(target.0) {
             *shown = approach(*shown, f64::from(to), dt, FADE);
         }
@@ -390,6 +394,13 @@ mod tests {
     }
     const TICK: Duration = Duration::from_millis(66);
     const TAU: Duration = Duration::from_secs(8);
+
+    impl Fader {
+        fn step(&mut self, t: Option<f64>, dt: Duration) -> Color {
+            let target = self.track(t, dt);
+            self.fade(target, dt)
+        }
+    }
 
     fn settle(f: &mut Fader, t: Option<f64>) -> Color {
         (0..1500).map(|_| f.step(t, TICK)).last().unwrap()

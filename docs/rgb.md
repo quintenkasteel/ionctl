@@ -104,7 +104,7 @@ output if the lighting is unchanged.
 Run the dashboard and lighting on the same exclusively locked HID connection:
 
 ```fish
-sudo systemctl stop ionctl-dashboard; sudo /usr/local/bin/ionctl display dashboard --rotate 60 --experimental --fps 2 --cpu-rgb
+sudo systemctl stop ionctl-dashboard; sudo /usr/local/bin/ionctl display dashboard --rotate 60 --experimental --fps 15 --cpu-rgb
 ```
 
 The color follows a gradient: blue (<=40°C), cyan (55°C), green (62°C),
@@ -179,5 +179,6 @@ matched by its exact PCI identity (10de:2504, subsystem 1458:4072) and its
 controller's probe reply at address 0x63 on "NVIDIA i2c adapter 1"; the
 display buses are never opened. The color packet is `40 R G B`, one I2C
 transaction per byte (about 5 ms in total), as used by OpenRGB. The persistent
-save command (`AA`) is never sent. The color is rewritten every 10 seconds even
+save command (`AA`) is never sent. The driver busy-waits during each transaction,
+so the GPU is updated at most 7.5 times per second. The color is rewritten every 10 seconds even
 when unchanged, so it takes over from the static color set at boot.

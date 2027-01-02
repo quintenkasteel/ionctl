@@ -69,10 +69,12 @@ unplugging can prevent restoration.
 
 The dashboard reads CPU package (Intel coretemp / AMD k10temp), AMD GPU edge
 temperature, VRAM and load via sysfs, and NVIDIA temperature, VRAM and load via
-`nvidia-smi`. Two discrete GPUs are shown simultaneously; additional GPUs page
+the driver's NVML library. The outer gauge is the CPU temperature (20–100°C) in
+the same colors as the LEDs; the small gauges are GPU load. Gauges glide at up
+to 15 FPS, but a frame is only drawn and sent when something moved. Two discrete GPUs are shown simultaneously; additional GPUs page
 through in pairs. Missing/ambiguous metrics show a dash or N/A. Preview the design
 without hardware using `ionctl dashboard-preview --sample preview.png` (illustrative
-readings) or omit `--sample` for current readings. Override sensor paths:
+readings; add `--alert` for an example alert) or omit `--sample` for current readings. Override sensor paths:
 
 ```fish
 ionctl display dashboard --experimental --cpu-sensor /sys/class/hwmon/hwmon2/temp1_input --gpu-sensor /sys/class/hwmon/hwmon4/temp1_input
@@ -86,9 +88,28 @@ If multiple matching coolers exist, specify `--device /dev/hidrawN`.
 sudo install -m 644 systemd/ionctl-dashboard.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now ionctl-dashboard
 ```
 
-The service defaults to 60° software rotation and 2 FPS. Set
-`ION_ROTATION` in `/etc/default/ionctl-dashboard` to override the angle.
+The service defaults to 60° software rotation and 15 FPS. Set
+`ION_ROTATION` or `ION_FPS` in `/etc/default/ionctl-dashboard` to override them.
 Stop the service before using any command that opens the cooler.
+
+### Alerts
+
+`--alerts` shows a banner on the screen and slowly pulses the screen and any
+linked lighting red when:
+
+| Condition | Raised | Cleared after |
+|---|---|---|
+| CPU at 97°C or more | 20 s | 30 s |
+| AMD GPU within 8°C of a critical limit, NVIDIA within 5°C of slowdown | 20 s | 30 s |
+| Local disk 95% full | checked each minute | 3 min |
+| Service failed | checked every 30 s | 3 min |
+
+Heat pulses until it is over; disks and services stop pulsing after 10 minutes
+and keep the banner. Add `--alert-user NAME` to also watch that user's services
+and `--alert-ignore NAME` (repeatable, trailing `*` allowed) to skip one. Some
+desktop housekeeping units are always skipped. To dismiss a failed service, fix
+it or run `systemctl reset-failed NAME` (`--user` for user services). Changes are
+logged to the journal. For the service, add the flags to `ION_RGB_ARGS`.
 
 ### RGB lighting
 

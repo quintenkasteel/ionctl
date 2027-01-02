@@ -93,7 +93,15 @@ fn font(bold: bool) -> Option<&'static fontdue::Font> {
     })
     .as_ref()
 }
-fn text(img: &mut RgbImage, value: &str, center: u32, baseline: u32, size: f32, color: Rgb<u8>) {
+pub(crate) fn text(
+    img: &mut RgbImage,
+    value: &str,
+    center: u32,
+    baseline: u32,
+    size: f32,
+    max_width: f32,
+    color: Rgb<u8>,
+) {
     if let Some(font) = font(size >= 30.0) {
         let measure = |size| {
             value
@@ -101,7 +109,6 @@ fn text(img: &mut RgbImage, value: &str, center: u32, baseline: u32, size: f32, 
                 .map(|c| font.metrics(c, size).advance_width)
                 .sum::<f32>()
         };
-        let max_width = if center == 240 { 350.0 } else { 162.0 };
         let size = (size * (max_width / measure(size)).min(1.0)).max(8.0);
         let width = measure(size);
         let mut x = center as f32 - width / 2.0;
@@ -173,95 +180,7 @@ pub fn sensor(kind: &str) -> Option<std::path::PathBuf> {
     // Multiple matching sensors are ambiguous; request explicit path.
     if paths.len() == 1 { paths.pop() } else { None }
 }
-#[derive(Debug, Default)]
-struct Gpu {
-    name: String,
-    pci: String,
-    temperature: Option<f64>,
-    used: Option<u64>,
-    total: Option<u64>,
-    load: Option<u64>,
-}
-fn number(path: &Path) -> Option<u64> {
-    fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-fn amd_gpus() -> Vec<Gpu> {
-    let mut result = Vec::new();
-    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
-        for entry in entries.flatten() {
-            let h = entry.path();
-            if fs::read_to_string(h.join("name"))
-                .unwrap_or_default()
-                .trim()
-                != "amdgpu"
-            {
-                continue;
-            }
-            let d = h.join("device");
-            let pci = d
-                .canonicalize()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_default();
-            let total = number(&d.join("mem_info_vram_total"));
-            let used = number(&d.join("mem_info_vram_used"));
-            let name = fs::read_to_string(d.join("product_name"))
-                .ok()
-                .map(|n| n.trim().replace("AMD ", "").to_uppercase())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "AMD RADEON".into());
-            result.push(Gpu {
-                name,
-                pci,
-                temperature: temp(Some(&h.join("temp1_input"))),
-                used,
-                total,
-                load: number(&d.join("gpu_busy_percent")),
-            });
-        }
-    }
-    result.sort_by(|a, b| a.pci.cmp(&b.pci));
-    result
-}
-fn parse_nvidia(output: &str) -> Vec<Gpu> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let fields: Vec<_> = line.split(',').map(str::trim).collect();
-            if fields.len() != 6 {
-                return None;
-            }
-            let mib = |s: &str| s.parse::<u64>().ok()?.checked_mul(1024 * 1024);
-            Some(Gpu {
-                name: fields[0]
-                    .replace("NVIDIA GeForce ", "")
-                    .replace("NVIDIA ", "")
-                    .to_uppercase(),
-                pci: fields[1].into(),
-                temperature: fields[2].parse::<f64>().ok().filter(|v| v.is_finite()),
-                used: mib(fields[3]),
-                total: mib(fields[4]),
-                load: fields[5].parse().ok(),
-            })
-        })
-        .collect()
-}
-fn nvidia_gpus() -> Vec<Gpu> {
-    // Use a bounded subprocess; missing drivers and unsupported metrics are nonfatal.
-    let output = std::process::Command::new("/usr/bin/timeout")
-        .args([
-            "2s",
-            "/usr/bin/nvidia-smi",
-            "--query-gpu=name,pci.bus_id,temperature.gpu,memory.used,memory.total,utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ])
-        .output();
-    match output {
-        Ok(o) if o.status.success() => parse_nvidia(&String::from_utf8_lossy(&o.stdout)),
-        _ => Vec::new(),
-    }
-}
-fn rect(img: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: Rgb<u8>) {
+pub(crate) fn rect(img: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: Rgb<u8>) {
     for yy in y..(y + h).min(img.height()) {
         for xx in x..(x + w).min(img.width()) {
             img.put_pixel(xx, yy, color);
@@ -288,206 +207,9 @@ fn at(img: &mut RgbImage, text: &str, x: u32, y: u32, scale: u32, color: Rgb<u8>
         }
     }
 }
-fn memory(g: &Gpu) -> (String, Option<f64>) {
-    match (g.used, g.total) {
-        (Some(u), Some(t)) if t > 0 => (
-            format!(
-                "{:.1}/{:.1}G",
-                u as f64 / 1073741824.0,
-                t as f64 / 1073741824.0
-            ),
-            Some((u as f64 / t as f64).clamp(0.0, 1.0)),
-        ),
-        _ => ("N/A".into(), None),
-    }
-}
-fn gpu_panel(img: &mut RgbImage, g: &Gpu, center: u32, accent: Rgb<u8>) {
-    let white = Rgb([241, 245, 249]);
-    let muted = Rgb([151, 168, 188]);
-    let name: String = g
-        .name
-        .replace("GRAPHICS", "")
-        .trim()
-        .chars()
-        .take(16)
-        .collect();
-    text(img, &name, center, 226, 16.0, accent);
-    text(
-        img,
-        &g.temperature.map_or("—".into(), |v| format!("{v:.0}°C")),
-        center,
-        273,
-        38.0,
-        white,
-    );
-    let (mem, ratio) = memory(g);
-    text(img, "VRAM", center, 296, 14.0, muted);
-    text(img, &mem.replace('G', " GiB"), center, 319, 19.0, white);
-    rect(img, center - 66, 333, 132, 6, Rgb([35, 48, 66]));
-    if let Some(r) = ratio {
-        rect(img, center - 66, 328, (132.0 * r).round() as u32, 5, accent);
-    }
-    text(
-        img,
-        &g.load.map_or("Load —".into(), |v| format!("Load {v}%")),
-        center,
-        364,
-        15.0,
-        muted,
-    );
-}
-pub fn dashboard(cpu: Option<&Path>, gpu: Option<&Path>) -> DynamicImage {
-    let mut gpus = amd_gpus();
-    if let Some(path) = gpu {
-        if let Some(g) = gpus.first_mut() {
-            g.temperature = temp(Some(path));
-        } else {
-            gpus.push(Gpu {
-                name: "GPU".into(),
-                temperature: temp(Some(path)),
-                ..Gpu::default()
-            });
-        }
-    }
-    let amd_count = gpus.len();
-    gpus.extend(nvidia_gpus());
-    dashboard_view(temp(cpu), &gpus, amd_count, false)
-}
-
-/// Offline sample with illustrative readings (not measurements).
-pub fn dashboard_sample() -> DynamicImage {
-    let gib = 1024 * 1024 * 1024;
-    dashboard_view(
-        Some(33.0),
-        &[
-            Gpu {
-                name: "AMD RADEON".into(),
-                temperature: Some(22.0),
-                used: Some(8 * gib),
-                total: Some(32 * gib),
-                load: Some(12),
-                ..Gpu::default()
-            },
-            Gpu {
-                name: "RTX 3060".into(),
-                temperature: Some(40.0),
-                used: Some(1587 * 1024 * 1024),
-                total: Some(12 * gib),
-                load: Some(0),
-                ..Gpu::default()
-            },
-        ],
-        1,
-        true,
-    )
-}
-fn dashboard_view(
-    cpu_temp: Option<f64>,
-    gpus: &[Gpu],
-    amd_count: usize,
-    sample: bool,
-) -> DynamicImage {
-    let mut img = RgbImage::new(p::WIDTH, p::HEIGHT);
-    for (x, y, px) in img.enumerate_pixels_mut() {
-        let r = ((x as f64 - 239.5).powi(2) + (y as f64 - 239.5).powi(2)).sqrt();
-        let a = ((y as f64 - 239.5).atan2(x as f64 - 239.5).to_degrees() + 450.0) % 360.0;
-        *px = if (222.0..225.0).contains(&r) && !(135.0..225.0).contains(&a) {
-            Rgb([39, 85, 110])
-        } else if r < 222.0 {
-            let t = (1.0 - r / 222.0).max(0.0);
-            Rgb([
-                (8.0 + 9.0 * t) as u8,
-                (13.0 + 15.0 * t) as u8,
-                (22.0 + 24.0 * t) as u8,
-            ])
-        } else {
-            Rgb([0, 0, 0])
-        };
-    }
-    let cyan = Rgb([90, 210, 255]);
-    let white = Rgb([241, 245, 249]);
-    let muted = Rgb([151, 168, 188]);
-    text(&mut img, "SYSTEM MONITOR", 240, 70, 18.0, muted);
-    text(&mut img, "CPU PACKAGE", 240, 105, 18.0, cyan);
-    text(
-        &mut img,
-        &cpu_temp.map_or("—".into(), |v| format!("{v:.0}°C")),
-        240,
-        171,
-        66.0,
-        white,
-    );
-    rect(&mut img, 85, 195, 310, 1, Rgb([35, 48, 66]));
-    if gpus.is_empty() {
-        text(&mut img, "No GPU metrics", 240, 275, 22.0, white);
-    } else {
-        let pages = gpus.len().div_ceil(2);
-        let page = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            / 5) as usize
-            % pages;
-        let count = (gpus.len() - page * 2).min(2);
-        for (slot, g) in gpus.iter().enumerate().skip(page * 2).take(2) {
-            gpu_panel(
-                &mut img,
-                g,
-                if count == 1 {
-                    240
-                } else if slot % 2 == 0 {
-                    150
-                } else {
-                    330
-                },
-                if slot < amd_count {
-                    Rgb([89, 205, 255])
-                } else {
-                    Rgb([147, 171, 255])
-                },
-            );
-        }
-        if count == 2 {
-            rect(&mut img, 239, 215, 1, 140, Rgb([35, 48, 66]));
-        }
-        if pages > 1 {
-            text(
-                &mut img,
-                &format!("GPU {}/{}", page + 1, pages),
-                240,
-                382,
-                13.0,
-                muted,
-            );
-        }
-    }
-    text(
-        &mut img,
-        if sample {
-            "ION  /  SAMPLE"
-        } else {
-            "ION  /  LIVE"
-        },
-        240,
-        405,
-        15.0,
-        muted,
-    );
-    DynamicImage::ImageRgb8(img)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn nvidia_csv_and_memory() {
-        let g = parse_nvidia("NVIDIA GeForce RTX 3060, 00000000:08:00.0, 40, 1587, 12288, 0");
-        assert_eq!(g.len(), 1);
-        assert_eq!(g[0].temperature, Some(40.0));
-        assert_eq!(g[0].total, Some(12 * 1073741824));
-        assert_eq!(memory(&g[0]).0, "1.5/12.0G");
-        assert!(parse_nvidia("invalid").is_empty());
-        assert_eq!(memory(&Gpu::default()).1, None);
-    }
     #[test]
     fn arbitrary_rotation() {
         let mut original = RgbImage::new(480, 480);

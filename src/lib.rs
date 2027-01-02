@@ -1,6 +1,9 @@
+pub mod alerts;
 pub mod cooling;
+pub mod dashboard;
 pub mod gpu_rgb;
 pub mod protocol;
 pub mod render;
 pub mod rgb;
+pub mod telemetry;
 pub mod usb;

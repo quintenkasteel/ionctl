@@ -2,8 +2,11 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use image::{AnimationDecoder, DynamicImage, ImageReader};
 use ionctl::{
+    alerts::{self, Alerts, Kind},
+    dashboard::{self, Dashboard},
     gpu_rgb::GpuRgb,
     protocol as p, render, rgb,
+    telemetry::{self, Snapshot},
     usb::{Device, Hid, RingRgb},
 };
 use std::{
@@ -11,7 +14,7 @@ use std::{
     io::BufReader,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -45,6 +48,9 @@ enum Command {
         /// Use illustrative dual-GPU metrics rather than the current machine.
         #[arg(long)]
         sample: bool,
+        /// Include an example alert (with --sample).
+        #[arg(long, requires = "sample")]
+        alert: bool,
         #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
         rotate: f64,
     },
@@ -147,6 +153,17 @@ enum Display {
         /// Seconds over which temperature changes are smoothed (0 = raw).
         #[arg(long, default_value_t = 8, value_parser=clap::value_parser!(u8).range(0..=60))]
         rgb_smoothing: u8,
+        /// Show failed services, full disks and overheating on the screen, and
+        /// pulse any lighting controlled by this command red.
+        #[arg(long)]
+        alerts: bool,
+        /// Also watch the services of this logged-in user (needs root).
+        #[arg(long, requires = "alerts")]
+        alert_user: Option<String>,
+        /// Service that may fail without an alert; a trailing * matches any
+        /// ending. Can be repeated.
+        #[arg(long, requires = "alerts")]
+        alert_ignore: Vec<String>,
         #[command(flatten)]
         options: Stream,
     },
@@ -216,6 +233,7 @@ struct TemperatureOptions {
     brightness: Option<u8>,
     gpu: bool,
     smoothing: Duration,
+    snapshot: Arc<Mutex<Snapshot>>,
 }
 
 /// Remembers what one device shows, so it is only written when that changes.
@@ -265,6 +283,68 @@ impl Output {
     }
 }
 
+struct AlertOptions {
+    user: Option<String>,
+    ignore: Vec<String>,
+}
+
+/// Runs on its own thread, so a slow driver or systemd cannot stall animation.
+fn run_telemetry(
+    cpu: Option<PathBuf>,
+    gpu: Option<PathBuf>,
+    options: Option<AlertOptions>,
+    shared: &Mutex<Snapshot>,
+    running: &AtomicBool,
+) {
+    let mut gpus = telemetry::Gpus::default();
+    let mut active = Alerts::default();
+    let mut shown = Vec::new();
+    for second in 0u64.. {
+        if !running.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut next = Snapshot {
+            cpu: render::temp(cpu.as_deref()),
+            gpus: gpus.read(gpu.as_deref()),
+            alerts: Vec::new(),
+            taken: Instant::now(),
+        };
+        if let Some(options) = &options {
+            let now = Instant::now();
+            active.update(Kind::Cpu, alerts::hot_cpu(next.cpu), now);
+            active.update(Kind::Gpu, alerts::hot_gpus(&next.gpus), now);
+            if second % 60 == 0 {
+                active.update(Kind::Disk, alerts::full_disks(), now);
+            }
+            if second % 30 == 0
+                && let Some(failed) =
+                    alerts::failed_services(options.user.as_deref(), &options.ignore)
+            {
+                active.update(Kind::Service, failed, now);
+            }
+            next.alerts = active.current(now);
+            let names: Vec<_> = next
+                .alerts
+                .iter()
+                .map(|a| format!("{}: {}", a.title, a.detail))
+                .collect();
+            if names != shown {
+                eprintln!(
+                    "Alerts: {}",
+                    if names.is_empty() {
+                        "none".into()
+                    } else {
+                        names.join(", ")
+                    }
+                );
+                shown = names;
+            }
+        }
+        *shared.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        thread::park_timeout(Duration::from_secs(1));
+    }
+}
+
 fn available<T>(name: &str, device: Result<T>) -> Option<T> {
     device
         .map_err(|e| eprintln!("RGB: {name} unavailable: {e:#}"))
@@ -304,6 +384,9 @@ fn run_lighting(mut hid: Hid, options: TemperatureOptions, running: &AtomicBool)
     let mut temperature = render::temp(options.sensor.as_deref());
     let mut sampled = Instant::now();
     let mut previous = Instant::now();
+    let started = Instant::now();
+    let mut pulsing = false;
+    let mut gpu_turn = false;
     while running.load(Ordering::Relaxed) {
         if sampled.elapsed() >= SENSOR {
             sampled = Instant::now();
@@ -312,9 +395,18 @@ fn run_lighting(mut hid: Hid, options: TemperatureOptions, running: &AtomicBool)
                 eprintln!("RGB: CPU sensor unavailable; lighting fades to black");
             }
             temperature = next;
+            pulsing = options
+                .snapshot
+                .lock()
+                .is_ok_and(|s| s.alerts.iter().any(|a| a.pulse));
         }
         let now = Instant::now();
-        let color = fader.step(temperature, now - previous);
+        let mut target = fader.track(temperature, now - previous);
+        if pulsing {
+            let level = dashboard::pulse(started.elapsed().as_secs_f64());
+            target = rgb::Color([(255.0 * level) as u8, 0, 0]);
+        }
+        let color = fader.fade(target, now - previous);
         previous = now;
         if let Some(ring) = &ring {
             ring_out.show(color, |c| hid.ring_rgb_write(ring, c, options.brightness));
@@ -322,7 +414,10 @@ fn run_lighting(mut hid: Hid, options: TemperatureOptions, running: &AtomicBool)
         if let Some(fans) = &fans {
             fans_out.show(color, |c| hid.fan_rgb_write(fans, c, options.brightness));
         }
-        if let Some(gpu) = &mut gpu {
+        // The NVIDIA driver busy-waits about 5 ms per color, more CPU time than
+        // everything else here together, so the GPU gets half the updates.
+        gpu_turn = !gpu_turn;
+        if let Some(gpu) = gpu.as_mut().filter(|_| gpu_turn) {
             gpu_out.show(color.scaled(options.brightness.unwrap_or(255)), |c| {
                 gpu.write(c)
             });
@@ -335,7 +430,8 @@ fn stream(
     device: &Device,
     options: &Stream,
     cpu_lighting: Option<TemperatureOptions>,
-    mut frame: impl FnMut(Duration) -> Result<Vec<u8>>,
+    // Draws into the buffer; false means it is unchanged.
+    mut draw: impl FnMut(Duration, &mut Vec<u8>) -> Result<bool>,
 ) -> Result<()> {
     ensure!(
         options.experimental,
@@ -369,6 +465,8 @@ fn stream(
             hid.set_mode(true)?;
         }
         let mut last_alive = None::<Instant>;
+        let mut pixels = Vec::new();
+        let mut sent = None::<Instant>;
         while running.load(Ordering::Relaxed)
             && (options.seconds == 0 || start.elapsed() < Duration::from_secs(options.seconds))
         {
@@ -377,8 +475,13 @@ fn stream(
                 hid.keepalive()?;
                 last_alive = Some(Instant::now());
             }
-            let pixels = frame(start.elapsed())?;
-            p::send_frame(&mut bulk, &pixels)?;
+            // The LCD needs a regular signal even when the picture is still.
+            if draw(start.elapsed(), &mut pixels)?
+                || sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+            {
+                p::send_frame(&mut bulk, &pixels)?;
+                sent = Some(Instant::now());
+            }
             let sleep = interval.saturating_sub(begin.elapsed());
             thread::sleep(sleep);
         }
@@ -437,14 +540,21 @@ fn run(cli: Cli) -> Result<()> {
         Command::DashboardPreview {
             output,
             sample,
+            alert,
             rotate,
         } => {
-            let frame = if sample {
-                render::dashboard_sample()
+            ensure!(rotate.is_finite(), "rotation must be finite");
+            let snapshot = if sample {
+                telemetry::sample(alert)
             } else {
-                render::dashboard(render::sensor("cpu").as_deref(), None)
+                Snapshot {
+                    cpu: render::temp(render::sensor("cpu").as_deref()),
+                    gpus: telemetry::Gpus::default().read(None),
+                    alerts: Vec::new(),
+                    taken: Instant::now(),
+                }
             };
-            render::render(&frame, rotate)?.save(output)?;
+            dashboard::decode(&Dashboard::new(rotate).draw_still(&snapshot)).save(output)?;
         }
         Command::Encode {
             input,
@@ -562,7 +672,10 @@ fn run(cli: Cli) -> Result<()> {
                     &Device::select(cli.device.as_deref())?,
                     &options,
                     None,
-                    |_| Ok(pixels.clone()),
+                    |_, out| {
+                        out.clone_from(&pixels);
+                        Ok(true)
+                    },
                 )?;
             }
             Display::Gif { input, options } => {
@@ -572,16 +685,18 @@ fn run(cli: Cli) -> Result<()> {
                     &Device::select(cli.device.as_deref())?,
                     &options,
                     None,
-                    |elapsed| {
+                    |elapsed, out| {
                         let mut t =
                             Duration::from_secs_f64(elapsed.as_secs_f64() % total.as_secs_f64());
                         for f in &frames {
                             if t < f.duration {
-                                return Ok(f.pixels.clone());
+                                out.clone_from(&f.pixels);
+                                return Ok(true);
                             }
                             t = t.saturating_sub(f.duration);
                         }
-                        Ok(frames.last().unwrap().pixels.clone())
+                        out.clone_from(&frames.last().unwrap().pixels);
+                        Ok(true)
                     },
                 )?;
             }
@@ -594,6 +709,9 @@ fn run(cli: Cli) -> Result<()> {
                 rgb_brightness,
                 gpu_rgb,
                 rgb_smoothing,
+                alerts,
+                alert_user,
+                alert_ignore,
                 options,
             } => {
                 ensure!(
@@ -603,8 +721,25 @@ fn run(cli: Cli) -> Result<()> {
                 let cpu = cpu_sensor.or_else(|| render::sensor("cpu"));
                 let gpu = gpu_sensor.or_else(|| render::sensor("gpu"));
                 eprintln!("CPU sensor: {cpu:?}; GPU sensor: {gpu:?} (N/A if not found)");
-                let mut cached = None::<(u64, Vec<u8>)>;
-                stream(
+                ensure!(options.rotate.is_finite(), "rotation must be finite");
+                let snapshot = Arc::new(Mutex::new(Snapshot {
+                    cpu: render::temp(cpu.as_deref()),
+                    gpus: Vec::new(),
+                    alerts: Vec::new(),
+                    taken: Instant::now(),
+                }));
+                let running = Arc::new(AtomicBool::new(true));
+                let sampler = {
+                    let (cpu, snapshot, running) = (cpu.clone(), snapshot.clone(), running.clone());
+                    let alerts = alerts.then_some(AlertOptions {
+                        user: alert_user,
+                        ignore: alert_ignore,
+                    });
+                    thread::spawn(move || run_telemetry(cpu, gpu, alerts, &snapshot, &running))
+                };
+                let mut dashboard = Dashboard::new(options.rotate);
+                let mut previous = Duration::ZERO;
+                let result = stream(
                     &Device::select(cli.device.as_deref())?,
                     &options,
                     cpu_rgb.then(|| TemperatureOptions {
@@ -614,21 +749,19 @@ fn run(cli: Cli) -> Result<()> {
                         brightness: rgb_brightness,
                         gpu: gpu_rgb,
                         smoothing: Duration::from_secs(rgb_smoothing.into()),
+                        snapshot: snapshot.clone(),
                     }),
-                    |elapsed| {
-                        let n = elapsed.as_secs();
-                        if cached.as_ref().is_none_or(|(last, _)| *last != n) {
-                            cached = Some((
-                                n,
-                                make_frame(
-                                    &render::dashboard(cpu.as_deref(), gpu.as_deref()),
-                                    options.rotate,
-                                )?,
-                            ));
-                        }
-                        Ok(cached.as_ref().unwrap().1.clone())
+                    |elapsed, out| {
+                        let dt = elapsed - previous;
+                        previous = elapsed;
+                        let now = snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        Ok(dashboard.draw(&now, dt, out))
                     },
-                )?;
+                );
+                running.store(false, Ordering::Relaxed);
+                sampler.thread().unpark();
+                let _ = sampler.join();
+                result?;
             }
         },
     }
