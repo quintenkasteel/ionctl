@@ -167,11 +167,26 @@ pub struct RingRgb {
     effects: Vec<u8>,
     state: rgb::Ring,
 }
+impl RingRgb {
+    /// Color shown when the session started, if it was static.
+    pub fn initial_color(&self) -> Option<rgb::Color> {
+        match self.state.colors[..] {
+            [color] if self.state.matches(color) => Some(color),
+            _ => None,
+        }
+    }
+}
 
 pub struct Hid {
     file: File,
 }
 impl Hid {
+    /// Second handle on the same locked, verified session (for the lighting thread).
+    pub fn share(&self) -> Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone().context("share HID session")?,
+        })
+    }
     // Linux generic ioctl encoding (x86_64/aarch64 and other asm-generic targets).
     fn ioctl(&self, nr: u32, dir: u32, buf: &mut [u8]) -> Result<usize> {
         let request = ((dir << 30) | ((buf.len() as u32) << 16) | (u32::from(b'H') << 8) | nr)

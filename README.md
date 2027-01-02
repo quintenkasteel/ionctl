@@ -99,7 +99,8 @@ sudo systemctl stop ionctl-dashboard; sudo /usr/local/bin/ionctl rgb info; sudo 
 Separate ring/fan control, CPU-temperature color gradient, optional startup
 service, motherboard/GPU lighting and protocol evidence: [RGB integration](docs/rgb.md).
 Run `ionctl display dashboard --rotate 60 --experimental --cpu-rgb` to
-link the cooler lighting to CPU temperature. Read-only radiator fan curve
+link the cooler lighting to CPU temperature with smooth fades; add `--gpu-rgb`
+to show the same color on a Gigabyte RTX 3060 EAGLE OC V2. Read-only radiator fan curve
 recommendations: [cooling research](docs/cooling.md), `ionctl fan-curve`.
 
 ## Safety and scope

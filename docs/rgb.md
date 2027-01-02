@@ -107,27 +107,34 @@ Run the dashboard and lighting on the same exclusively locked HID connection:
 sudo systemctl stop ionctl-dashboard; sudo /usr/local/bin/ionctl display dashboard --rotate 60 --experimental --fps 2 --cpu-rgb
 ```
 
-The temperature color is interpolated from blue (<=40°C), cyan (55°C),
-amber (70°C) to red (>=85°C). It samples the same CPU package sensor as the
-dashboard every five seconds, ignores fluctuations smaller than 2°C between
-the endpoints and sends only changed colors. If the reading is absent or
-invalid, the LEDs use black, not a misleading cold color. This is an
-indicator, not a fan-speed or pump controller. Lighting failures do not stop
-LCD telemetry. Initial capability/status queries run once; updates reuse
-the validated lighting settings.
+The color follows a gradient: blue (<=40°C), cyan (55°C), green (62°C),
+amber (70°C), red (>=85°C). The CPU package sensor is read twice a second and
+smoothed over 8 seconds (`--rgb-smoothing N`, 0 = raw), because bursty load
+moves it by 20°C within a second. A separate thread updates the LEDs up to 15
+times per second and only writes changed colors, so they fade instead of
+switching. If the reading is absent or invalid, the LEDs fade to black, not a
+misleading cold color. This is an indicator, not a fan-speed or pump
+controller. Lighting failures do not stop LCD telemetry.
+
+Add `--gpu-rgb` to show the same color on the RTX 3060 (see
+[Motherboard and NVIDIA](#motherboard-and-nvidia)).
+
+No save command is sent to the ring or fans, and none is known. Whether their
+firmware stores colors by itself has not been tested: after a full power-off,
+check whether the ring starts in its last color before the dashboard runs.
 
 Choose specific LEDs with `--rgb-zone ring` or `--rgb-zone fans`, and
 optionally set `--rgb-brightness 128` (0–255). If the broadcast lighting
 write is accepted but does not visibly change the fans, test the individual
 port using `rgb set 0000FF --zone fans --port 1 --experimental`; if that works,
-use `--cpu-rgb --rgb-port 1` for the live dashboard. The OpenRGB motherboard/GPU
-service stays static; the live loop controls only the Ion lighting reports.
+use `--cpu-rgb --rgb-port 1` for the live dashboard. The OpenRGB service keeps
+the motherboard headers static.
 
 For boot persistence install the updated dashboard service, then add a
 systemd drop-in to opt in:
 
 ```fish
-sudo install -m 644 systemd/ionctl-dashboard.service /etc/systemd/system/ && sudo mkdir -p /etc/systemd/system/ionctl-dashboard.service.d && printf '[Service]\nEnvironment=ION_RGB_ARGS=--cpu-rgb\n' | sudo tee /etc/systemd/system/ionctl-dashboard.service.d/cpu-rgb.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart ionctl-dashboard
+sudo install -m 644 systemd/ionctl-dashboard.service /etc/systemd/system/ && sudo mkdir -p /etc/systemd/system/ionctl-dashboard.service.d && printf '[Service]\nEnvironment="ION_RGB_ARGS=--cpu-rgb --gpu-rgb"\n' | sudo tee /etc/systemd/system/ionctl-dashboard.service.d/cpu-rgb.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart ionctl-dashboard
 ```
 
 If the previous experimental standalone cooler RGB service was enabled,
@@ -164,3 +171,13 @@ listed as an OpenRGB controller; its LEDs are controlled directly by ionctl.
 ```fish
 sudo install -m 755 scripts/ionctl-msi-rgb /usr/local/libexec/ && sudo install -m 644 systemd/ionctl-msi-rgb.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now ionctl-msi-rgb
 ```
+
+### Live GPU color
+
+`--gpu-rgb` drives the RTX 3060 EAGLE OC V2 directly, without OpenRGB. It is
+matched by its exact PCI identity (10de:2504, subsystem 1458:4072) and its
+controller's probe reply at address 0x63 on "NVIDIA i2c adapter 1"; the
+display buses are never opened. The color packet is `40 R G B`, one I2C
+transaction per byte (about 5 ms in total), as used by OpenRGB. The persistent
+save command (`AA`) is never sent. The color is rewritten every 10 seconds even
+when unchanged, so it takes over from the static color set at boot.

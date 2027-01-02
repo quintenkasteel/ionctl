@@ -2,8 +2,9 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use image::{AnimationDecoder, DynamicImage, ImageReader};
 use ionctl::{
+    gpu_rgb::GpuRgb,
     protocol as p, render, rgb,
-    usb::{Device, FanRgb, Hid, RingRgb},
+    usb::{Device, Hid, RingRgb},
 };
 use std::{
     fs::File,
@@ -140,6 +141,12 @@ enum Display {
         /// Override lighting brightness (0-255). Does not control cooling.
         #[arg(long, requires = "cpu_rgb")]
         rgb_brightness: Option<u8>,
+        /// Show the same color on a Gigabyte RTX 3060 EAGLE OC V2.
+        #[arg(long, requires = "cpu_rgb")]
+        gpu_rgb: bool,
+        /// Seconds over which temperature changes are smoothed (0 = raw).
+        #[arg(long, default_value_t = 8, value_parser=clap::value_parser!(u8).range(0..=60))]
+        rgb_smoothing: u8,
         #[command(flatten)]
         options: Stream,
     },
@@ -207,90 +214,120 @@ struct TemperatureOptions {
     zone: Zone,
     port: Option<u8>,
     brightness: Option<u8>,
+    gpu: bool,
+    smoothing: Duration,
 }
 
-struct TemperatureLighting {
-    options: TemperatureOptions,
-    ring: Option<RingRgb>,
-    fans: Option<FanRgb>,
-    last_ring: Option<rgb::Color>,
-    last_fans: Option<rgb::Color>,
-    tracker: rgb::TemperatureTracker,
-    next_update: Instant,
+/// Remembers what one device shows, so it is only written when that changes.
+struct Output {
+    name: &'static str,
+    last: Option<rgb::Color>,
+    written: Instant,
+    /// Rewrite an unchanged color this often, for devices other tools also set.
+    refresh: Option<Duration>,
+    failing: bool,
 }
-impl TemperatureLighting {
-    fn new(hid: &mut Hid, options: TemperatureOptions) -> Self {
-        let ring = if options.zone != Zone::Fans {
-            match hid.prepare_ring_rgb() {
-                Ok(control) => Some(control),
-                Err(e) => {
-                    eprintln!("CPU RGB: ring unavailable: {e:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let fans = if options.zone != Zone::Ring {
-            match hid.prepare_fan_rgb(options.port) {
-                Ok(control) => Some(control),
-                Err(e) => {
-                    eprintln!("CPU RGB: fan ARGB unavailable: {e:#}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        eprintln!("CPU RGB: blue <=40°C, cyan 55°C, amber 70°C, red >=85°C; 5s update interval.");
+impl Output {
+    fn new(name: &'static str, refresh: Option<Duration>) -> Self {
         Self {
-            options,
-            ring,
-            fans,
-            last_ring: None,
-            last_fans: None,
-            tracker: rgb::TemperatureTracker::default(),
-            next_update: Instant::now(),
+            name,
+            last: None,
+            written: Instant::now(),
+            refresh,
+            failing: false,
         }
     }
-    fn update(&mut self, hid: &Hid) {
-        if Instant::now() < self.next_update {
+    fn show(&mut self, color: rgb::Color, write: impl FnOnce(rgb::Color) -> Result<()>) {
+        let due = if self.failing {
+            self.written.elapsed() >= Duration::from_secs(5)
+        } else {
+            self.last != Some(color) || self.refresh.is_some_and(|r| self.written.elapsed() >= r)
+        };
+        if !due {
             return;
         }
-        self.next_update = Instant::now() + Duration::from_secs(5);
-        let temp = render::temp(self.options.sensor.as_deref());
-        let color = self.tracker.color(temp);
-        // Missing sensor: black, never fake a cold reading.
-        let mut changed = false;
-        if let Some(ring) = &self.ring
-            && self.last_ring != Some(color)
-        {
-            match hid.ring_rgb_write(ring, color, self.options.brightness) {
-                Ok(()) => {
-                    self.last_ring = Some(color);
-                    changed = true;
+        self.written = Instant::now();
+        match write(color) {
+            Ok(()) => {
+                if self.failing {
+                    eprintln!("RGB: {} recovered", self.name);
                 }
-                Err(e) => eprintln!("CPU RGB ring update failed: {e:#}"),
+                self.failing = false;
+                self.last = Some(color);
             }
-        }
-        if let Some(fans) = &self.fans
-            && self.last_fans != Some(color)
-        {
-            match hid.fan_rgb_write(fans, color, self.options.brightness) {
-                Ok(()) => {
-                    self.last_fans = Some(color);
-                    changed = true;
+            Err(e) => {
+                if !self.failing {
+                    eprintln!("RGB: {} update failed, retrying every 5s: {e:#}", self.name);
                 }
-                Err(e) => eprintln!("CPU RGB fan update failed: {e:#}"),
+                self.failing = true;
             }
         }
-        if changed {
-            if let Some(t) = temp.filter(|t| rgb::temperature_color(*t).is_some()) {
-                eprintln!("CPU RGB: {t:.1}°C -> {color} (lighting command sent)");
-            } else {
-                eprintln!("CPU RGB: CPU sensor unavailable; lighting set to black");
+    }
+}
+
+fn available<T>(name: &str, device: Result<T>) -> Option<T> {
+    device
+        .map_err(|e| eprintln!("RGB: {name} unavailable: {e:#}"))
+        .ok()
+}
+
+/// Runs beside the LCD stream: rendering telemetry must not stall the fades.
+fn run_lighting(mut hid: Hid, options: TemperatureOptions, running: &AtomicBool) {
+    const TICK: Duration = Duration::from_millis(66);
+    const SENSOR: Duration = Duration::from_millis(500);
+    let ring = (options.zone != Zone::Fans)
+        .then(|| available("ring", hid.prepare_ring_rgb()))
+        .flatten();
+    let mut gpu = options
+        .gpu
+        .then(|| available("GPU", GpuRgb::open()))
+        .flatten();
+    let fans = (options.zone != Zone::Ring)
+        .then(|| available("fan ARGB", hid.prepare_fan_rgb(options.port)))
+        .flatten();
+    let start = ring
+        .as_ref()
+        .and_then(RingRgb::initial_color)
+        .unwrap_or(rgb::Color([0, 0, 0]));
+    let mut fader = rgb::Fader::new(start, options.smoothing);
+    let mut ring_out = Output::new("ring", None);
+    let mut fans_out = Output::new("fan ARGB", None);
+    // OpenRGB (boot service, manual use) can also set the GPU.
+    let mut gpu_out = Output::new("GPU", Some(Duration::from_secs(10)));
+    eprintln!(
+        "RGB: CPU temperature gradient, blue <=40°C, cyan 55°C, green 62°C, amber 70°C, red >=85°C; {}s smoothing; ring {}, fans {}, GPU {}.",
+        options.smoothing.as_secs(),
+        ring.is_some(),
+        fans.is_some(),
+        gpu.is_some()
+    );
+    let mut temperature = render::temp(options.sensor.as_deref());
+    let mut sampled = Instant::now();
+    let mut previous = Instant::now();
+    while running.load(Ordering::Relaxed) {
+        if sampled.elapsed() >= SENSOR {
+            sampled = Instant::now();
+            let next = render::temp(options.sensor.as_deref());
+            if next.is_none() && temperature.is_some() {
+                eprintln!("RGB: CPU sensor unavailable; lighting fades to black");
             }
+            temperature = next;
         }
+        let now = Instant::now();
+        let color = fader.step(temperature, now - previous);
+        previous = now;
+        if let Some(ring) = &ring {
+            ring_out.show(color, |c| hid.ring_rgb_write(ring, c, options.brightness));
+        }
+        if let Some(fans) = &fans {
+            fans_out.show(color, |c| hid.fan_rgb_write(fans, c, options.brightness));
+        }
+        if let Some(gpu) = &mut gpu {
+            gpu_out.show(color.scaled(options.brightness.unwrap_or(255)), |c| {
+                gpu.write(c)
+            });
+        }
+        thread::sleep(TICK.saturating_sub(now.elapsed()));
     }
 }
 
@@ -314,9 +351,15 @@ fn stream(
     let flag = running.clone();
     ctrlc::set_handler(move || flag.store(false, Ordering::Relaxed))?;
     let interval = Duration::from_secs_f64(1.0 / options.fps as f64);
-    // A single locked HID session owns both the light and LCD. The RGB initial
-    // queries run once; subsequent temperature updates only send changed colors.
-    let mut lighting = cpu_lighting.map(|opts| TemperatureLighting::new(&mut hid, opts));
+    // Both threads use one locked HID session.
+    let lighting = match cpu_lighting {
+        Some(options) => {
+            let hid = hid.share()?;
+            let running = running.clone();
+            Some(thread::spawn(move || run_lighting(hid, options, &running)))
+        }
+        None => None,
+    };
     let start = Instant::now();
     // Never touch native rotation, LCD brightness, fan speed, pump, saving or
     // firmware. RGB is only changed when explicitly requested.
@@ -334,9 +377,6 @@ fn stream(
                 hid.keepalive()?;
                 last_alive = Some(Instant::now());
             }
-            if let Some(lighting) = &mut lighting {
-                lighting.update(&hid);
-            }
             let pixels = frame(start.elapsed())?;
             p::send_frame(&mut bulk, &pixels)?;
             let sleep = interval.saturating_sub(begin.elapsed());
@@ -344,6 +384,10 @@ fn stream(
         }
         Ok(())
     })();
+    running.store(false, Ordering::Relaxed);
+    if lighting.is_some_and(|thread| thread.join().is_err()) {
+        eprintln!("RGB: lighting thread panicked");
+    }
     // Restore only the mode changed by this process, even on transfer error.
     let restore = if old_mode == 0 {
         hid.set_mode(false)
@@ -548,6 +592,8 @@ fn run(cli: Cli) -> Result<()> {
                 rgb_zone,
                 rgb_port,
                 rgb_brightness,
+                gpu_rgb,
+                rgb_smoothing,
                 options,
             } => {
                 ensure!(
@@ -566,6 +612,8 @@ fn run(cli: Cli) -> Result<()> {
                         zone: rgb_zone,
                         port: rgb_port,
                         brightness: rgb_brightness,
+                        gpu: gpu_rgb,
+                        smoothing: Duration::from_secs(rgb_smoothing.into()),
                     }),
                     |elapsed| {
                         let n = elapsed.as_secs();

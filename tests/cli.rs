@@ -101,4 +101,10 @@ fn cooling_curve_and_cpu_rgb_cli() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("--cpu-rgb"));
     assert!(String::from_utf8_lossy(&out.stdout).contains("--rgb-zone"));
+    let out = Command::new(cli)
+        .args(["display", "dashboard", "--gpu-rgb"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--cpu-rgb"));
 }

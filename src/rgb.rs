@@ -1,7 +1,7 @@
 //! Lighting-only protocol, derived from MasterCTRL's ARGBCtrlSubDevice.
 //! See docs/rgb.md for evidence and hardware-validation status.
 use anyhow::{Result, ensure};
-use std::{fmt, str::FromStr};
+use std::{fmt, str::FromStr, time::Duration};
 
 pub const CAPABILITIES: u8 = 0x0d;
 pub const CAPABILITIES_LEN: usize = 17;
@@ -12,6 +12,15 @@ pub const STATIC: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Color(pub [u8; 3]);
+
+impl Color {
+    pub fn scaled(self, brightness: u8) -> Self {
+        Self(
+            self.0
+                .map(|v| (u16::from(v) * u16::from(brightness) / 255) as u8),
+        )
+    }
+}
 
 impl FromStr for Color {
     type Err = anyhow::Error;
@@ -152,9 +161,11 @@ impl StaticSettings {
 
 /// A measured CPU package temperature maps to a decorative lighting color.
 /// No cooling controls are changed and these are not CPU safety limits.
-pub const TEMPERATURE_COLORS: [(f64, Color); 4] = [
+pub const TEMPERATURE_COLORS: [(f64, Color); 5] = [
     (40.0, Color([0, 0, 255])),
     (55.0, Color([0, 255, 255])),
+    // Without green here, cyan to amber passes through a washed-out grey.
+    (62.0, Color([0, 255, 0])),
     (70.0, Color([255, 160, 0])),
     (85.0, Color([255, 0, 0])),
 ];
@@ -177,35 +188,52 @@ pub fn temperature_color(celsius: f64) -> Option<Color> {
             })));
         }
     }
-    Some(TEMPERATURE_COLORS[3].1)
+    Some(TEMPERATURE_COLORS[TEMPERATURE_COLORS.len() - 1].1)
 }
 
-/// Quantize small fluctuations; loss of valid telemetry is shown as black, not cold blue.
-#[derive(Default)]
-pub struct TemperatureTracker {
-    last: Option<f64>,
+/// Time constant of the color fade itself (startup, sensor loss/return).
+const FADE: Duration = Duration::from_millis(600);
+
+fn approach(from: f64, to: f64, dt: Duration, tau: Duration) -> f64 {
+    if tau.is_zero() {
+        return to;
+    }
+    to + (from - to) * (-dt.as_secs_f64() / tau.as_secs_f64()).exp()
 }
 
-impl TemperatureTracker {
-    pub fn color(&mut self, temperature: Option<f64>) -> Color {
-        let Some(t) = temperature.filter(|t| temperature_color(*t).is_some()) else {
-            self.last = None;
-            return Color([0, 0, 0]);
-        };
-        // Always respect the end points, but suppress ±1°C oscillation in between.
-        let t = if t <= 40.0 || t >= 85.0 {
-            t
-        } else if let Some(last) = self.last {
-            if (t - last).abs() < 2.0 && last > 40.0 && last < 85.0 {
-                last
-            } else {
-                t
-            }
-        } else {
-            t
-        };
-        self.last = Some(t);
-        temperature_color(t).unwrap_or(Color([0, 0, 0]))
+/// Glides along the temperature gradient. Package temperature jumps by 20°C
+/// within a second under bursty load, so it is low-pass filtered first.
+/// Loss of valid telemetry fades to black, not cold blue.
+pub struct Fader {
+    smoothing: Duration,
+    temperature: Option<f64>,
+    shown: [f64; 3],
+}
+
+impl Fader {
+    pub fn new(start: Color, smoothing: Duration) -> Self {
+        Self {
+            smoothing,
+            temperature: None,
+            shown: start.0.map(f64::from),
+        }
+    }
+
+    pub fn step(&mut self, temperature: Option<f64>, dt: Duration) -> Color {
+        self.temperature = temperature
+            .filter(|t| temperature_color(*t).is_some())
+            .map(|t| match self.temperature {
+                Some(last) => approach(last, t, dt, self.smoothing),
+                None => t,
+            });
+        let target = self
+            .temperature
+            .and_then(temperature_color)
+            .unwrap_or(Color([0, 0, 0]));
+        for (shown, to) in self.shown.iter_mut().zip(target.0) {
+            *shown = approach(*shown, f64::from(to), dt, FADE);
+        }
+        Color(self.shown.map(|v| v.round() as u8))
     }
 }
 
@@ -351,7 +379,7 @@ mod tests {
         );
     }
     #[test]
-    fn temperature_colors_and_hysteresis() {
+    fn temperature_colors() {
         assert_eq!(temperature_color(30.0), Some(Color([0, 0, 255])));
         for (t, c) in TEMPERATURE_COLORS {
             assert_eq!(temperature_color(t), Some(c));
@@ -359,13 +387,58 @@ mod tests {
         assert_eq!(temperature_color(100.0), Some(Color([255, 0, 0])));
         assert_eq!(temperature_color(f64::NAN), None);
         assert_eq!(temperature_color(151.0), None);
-        let mut tracker = TemperatureTracker::default();
-        let c = tracker.color(Some(60.0));
-        assert_eq!(tracker.color(Some(61.0)), c);
-        assert_ne!(tracker.color(Some(63.0)), c);
-        assert_eq!(tracker.color(None), Color([0, 0, 0]));
-        assert_eq!(tracker.color(Some(33.0)), Color([0, 0, 255]));
     }
+    const TICK: Duration = Duration::from_millis(66);
+    const TAU: Duration = Duration::from_secs(8);
+
+    fn settle(f: &mut Fader, t: Option<f64>) -> Color {
+        (0..1500).map(|_| f.step(t, TICK)).last().unwrap()
+    }
+
+    #[test]
+    fn fades_without_jumps() {
+        let mut fader = Fader::new(Color([0, 0, 255]), TAU);
+        let mut last = settle(&mut fader, Some(40.0));
+        assert_eq!(last, Color([0, 0, 255]));
+        for _ in 0..1500 {
+            let next = fader.step(Some(90.0), TICK);
+            for (a, b) in last.0.iter().zip(next.0) {
+                assert!(a.abs_diff(b) <= 20, "{last} -> {next}");
+            }
+            last = next;
+        }
+        assert_eq!(last, Color([255, 0, 0]));
+    }
+
+    #[test]
+    fn one_second_spike_barely_shows() {
+        let mut fader = Fader::new(Color([0, 0, 0]), TAU);
+        let before = settle(&mut fader, Some(72.0));
+        for _ in 0..15 {
+            fader.step(Some(50.0), TICK);
+        }
+        let temperature = fader.temperature.unwrap();
+        assert!(temperature > 69.0, "{temperature}");
+        assert_eq!(settle(&mut fader, Some(72.0)), before);
+    }
+
+    #[test]
+    fn sensor_loss_is_black_and_recovers() {
+        let mut fader = Fader::new(Color([0, 0, 255]), TAU);
+        settle(&mut fader, Some(85.0));
+        assert_ne!(fader.step(None, TICK), Color([0, 0, 0]));
+        assert_eq!(settle(&mut fader, None), Color([0, 0, 0]));
+        assert_eq!(settle(&mut fader, Some(f64::NAN)), Color([0, 0, 0]));
+        assert_eq!(settle(&mut fader, Some(33.0)), Color([0, 0, 255]));
+    }
+
+    #[test]
+    fn brightness_scaling() {
+        assert_eq!(Color([255, 100, 0]).scaled(255), Color([255, 100, 0]));
+        assert_eq!(Color([255, 100, 0]).scaled(0), Color([0, 0, 0]));
+        assert_eq!(Color([255, 100, 0]).scaled(128), Color([128, 50, 0]));
+    }
+
     #[test]
     fn validation() {
         assert!("zzzzzz".parse::<Color>().is_err());
